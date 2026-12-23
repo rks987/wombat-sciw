@@ -1,0 +1,216 @@
+# wlib/sciw/manifold.wh -- Smooth Manifolds, Bidirectional Charts, Pullbacks/Pushforwards,
+#                          and Standard Riemannian & Lorentzian Spacetimes
+#
+# Metrics `metricFn : List(Any) -> List(List(Any))` accept polymorphic scalar coordinates
+# (Float64, DualVal, OR Levi-Civita LCVal!), enabling exact 1st AND 2nd metric partial
+# derivatives with ZERO finite-difference truncation error!
+
+%^package wombat.sciw.manifold
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+%^import wombat.sciw.ad
+
+`ChartVal = < :
+  `name : String;
+  `dim : Nat;
+  `fwd : Any;          # point -> List(Float64) coords
+  `rev : Any;          # List(Float64) coords -> point
+>;
+
+`ManifoldVal = < :
+  `name : String;
+  `dim : Nat;
+  `metricFn : Any;     # coords (List of Float64 | DualVal | LCVal) -> List(List(scalar))
+  `signature : List(Int);  # e.g. [1, 1] for S^2, [1, -1, -1, -1] for Schwarzschild
+>;
+
+`isChartVal = { Any`x =>> Bool : valTag(x) == "struct:ChartVal" };
+`isManifoldVal = { Any`x =>> Bool : valTag(x) == "struct:ManifoldVal" };
+
+`makeChart = { String`name * Nat`dim * Any`fwd * Any`rev =>> ChartVal :
+  @<ChartVal : name = name; dim = dim; fwd = fwd; rev = rev;>
+};
+
+`makeManifold = { String`name * Nat`dim * Any`metricFn * List(Int)`sig =>> ManifoldVal :
+  @<ManifoldVal : name = name; dim = dim; metricFn = metricFn; signature = sig;>
+};
+
+# Chart transition map: c1 -> c2 (via c2.fwd ∘ c1.rev) and exact AD Jacobian!
+`chartTransition = { ChartVal`c1 * ChartVal`c2 * List(Any)`coords ~>> List(Any) :
+  c2.fwd(c1.rev(coords))
+};
+
+`chartJacobian = { ChartVal`c1 * ChartVal`c2 * List(Any)`coords ~>> TensorVal :
+  jacobianFwd({ Any`u ~>> Any : c2.fwd(c1.rev(u)) }, coords)
+};
+
+# Smooth map pushforward f_* : T_x M -> T_{f(x)} N  and pullback f^* : T^*_{f(x)} N -> T^*_x M
+`pushforward = { Any`f * List(Any)`x * TensorVal`v ~>> TensorVal :
+  `jac = jacobianFwd(f, x);
+  tensorMatMul(jac, v)
+};
+
+`pullback1Form = { Any`f * List(Any)`x * TensorVal`alpha ~>> TensorVal :
+  `jac = jacobianFwd(f, x);
+  `jacT = tensorTranspose(jac);
+  `res = tensorMatMul(jacT, alpha);
+  @<TensorVal : shape = res.shape; variance = ["down"]; data = res.data;>
+};
+
+# --- Helper: evaluate polymorphic metric matrix at pure Float64 coords -> TensorVal ---
+`metricAt = { ManifoldVal`man * List(Any)`xs ~>> TensorVal :
+  `fs = local List(Float64) [];
+  for `x in xs do fs := listAppend(fs.get, cfToFloat(x)) od;
+  `rows = man.metricFn(fs.get);
+  `n = man.dim;
+  `flat = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `row = rows.at(i.get);
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { : flat := listAppend(flat.get, cfToFloat(row.at(j.get))); j +:= 1; jL() })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<TensorVal : shape = [n, n]; variance = ["down", "down"]; data = f64FromList(flat.get);>
+};
+
+`invMetricAt = { ManifoldVal`man * List(Any)`xs ~>> TensorVal :
+  `g = metricAt(man, xs);
+  `invArr = f64Inv(asF64Arr(g.data), man.dim);
+  @<TensorVal : shape = [man.dim, man.dim]; variance = ["up", "up"]; data = invArr;>
+};
+
+# --- Standard Built-In Riemannian & Lorentzian Manifolds ---
+# Note: metricFn uses polymorphic arithmetic (`sciwAddSub`/`sciwMulDiv` or explicit
+# polymorphic ops) — here we write helper ops supporting Float64, DualVal, and LCVal
+# directly so manifold.wh works cleanly inside `wlib/sciw/all.wh`!
+
+`polyAdd = { Any`a * Any`b ~>> Any :
+  ({ : isLCVal(a) = Bool.true; lcAddSub(a, asLC(b, a.order), Bool.false) } ~
+   { : isLCVal(b) = Bool.true; lcAddSub(asLC(a, b.order), b, Bool.false) } ~
+   { : isDualVal(a) = Bool.true; dualAdd(a, asDual(b)) } ~
+   { : isDualVal(b) = Bool.true; dualAdd(asDual(a), b) } ~
+   { : cfToFloat(a) + cfToFloat(b) })(unit)
+};
+
+`polySub = { Any`a * Any`b ~>> Any :
+  ({ : isLCVal(a) = Bool.true; lcAddSub(a, asLC(b, a.order), Bool.true) } ~
+   { : isLCVal(b) = Bool.true; lcAddSub(asLC(a, b.order), b, Bool.true) } ~
+   { : isDualVal(a) = Bool.true; dualSub(a, asDual(b)) } ~
+   { : isDualVal(b) = Bool.true; dualSub(asDual(a), b) } ~
+   { : cfToFloat(a) - cfToFloat(b) })(unit)
+};
+
+`polyMul = { Any`a * Any`b ~>> Any :
+  ({ : isLCVal(a) = Bool.true; lcMul(a, asLC(b, a.order)) } ~
+   { : isLCVal(b) = Bool.true; lcMul(asLC(a, b.order), b) } ~
+   { : isDualVal(a) = Bool.true; dualMul(a, asDual(b)) } ~
+   { : isDualVal(b) = Bool.true; dualMul(asDual(a), b) } ~
+   { : cfToFloat(a) × cfToFloat(b) })(unit)
+};
+
+`polyDiv = { Any`a * Any`b ~>> Any :
+  ({ : isLCVal(a) = Bool.true; lcDiv(a, asLC(b, a.order)) } ~
+   { : isLCVal(b) = Bool.true; lcDiv(asLC(a, b.order), b) } ~
+   { : isDualVal(a) = Bool.true; dualDiv(a, asDual(b)) } ~
+   { : isDualVal(b) = Bool.true; dualDiv(asDual(a), b) } ~
+   { : floatDiv(cfToFloat(a), cfToFloat(b)) })(unit)
+};
+
+`polyNeg = { Any`a ~>> Any :
+  ({ : isLCVal(a) = Bool.true; lcNeg(a) } ~
+   { : isDualVal(a) = Bool.true; dualNeg(a) } ~
+   { : 0.0 - cfToFloat(a) })(unit)
+};
+
+`polySin = { Any`a ~>> Any :
+  ({ : isLCVal(a) = Bool.true; lcSin(a) } ~
+   { : isDualVal(a) = Bool.true; dualSin(a) } ~
+   { : mathSin(cfToFloat(a)) })(unit)
+};
+
+`polyCos = { Any`a ~>> Any :
+  ({ : isLCVal(a) = Bool.true; lcCos(a) } ~
+   { : isDualVal(a) = Bool.true; dualCos(a) } ~
+   { : mathCos(cfToFloat(a)) })(unit)
+};
+
+`polySqrt = { Any`a ~>> Any :
+  ({ : isLCVal(a) = Bool.true; lcSqrt(a) } ~
+   { : isDualVal(a) = Bool.true; dualSqrt(a) } ~
+   { : mathSqrt(cfToFloat(a)) })(unit)
+};
+
+# 1. 2-Sphere S^2 of radius R: coords = [theta, phi], ds^2 = R^2 dtheta^2 + R^2 sin^2(theta) dphi^2
+`sphereManifold = { Any`radVal ~>> ManifoldVal :
+  `R = cfToFloat(radVal);
+  `R2 = R × R;
+  `gFn = { List(Any)`xs ~>> List(List(Any)) :
+    `th = xs.at(0);
+    `sth = polySin(th);
+    `g11 = polyMul(R2, polyMul(sth, sth));
+    [[R2, 0.0], [0.0, g11]]
+  };
+  makeManifold("S2(R=" + floatFormat(R) + ")", 2, gFn, [1, 1])
+};
+
+# 2. 2-Torus T^2 with major radius R, minor radius r: coords = [u, v]
+`torusManifold = { Any`bigR * Any`smallR ~>> ManifoldVal :
+  `R = cfToFloat(bigR); `r = cfToFloat(smallR);
+  `r2 = r × r;
+  `gFn = { List(Any)`xs ~>> List(List(Any)) :
+    `u = xs.at(0);
+    `rad = polyAdd(R, polyMul(r, polyCos(u)));
+    [[r2, 0.0], [0.0, polyMul(rad, rad)]]
+  };
+  makeManifold("T2", 2, gFn, [1, 1])
+};
+
+# 3. Hyperbolic Plane H^2 (Poincaré upper half-plane): coords = [x, y], ds^2 = (dx^2 + dy^2)/y^2 (K = -1!)
+`hyperbolicPlane = { Unit _ ~>> ManifoldVal :
+  `gFn = { List(Any)`xs ~>> List(List(Any)) :
+    `y = xs.at(1);
+    `invY2 = polyDiv(1.0, polyMul(y, y));
+    [[invY2, 0.0], [0.0, invY2]]
+  };
+  makeManifold("H2", 2, gFn, [1, 1])
+};
+
+# 4. 4D Schwarzschild Black Hole Spacetime (G = c = 1): coords = [t, r, theta, phi]
+#    ds^2 = f(r) dt^2 - f(r)^(-1) dr^2 - r^2 dtheta^2 - r^2 sin^2(theta) dphi^2, f(r) = 1 - 2M/r
+`schwarzschildManifold = { Any`massVal ~>> ManifoldVal :
+  `M = cfToFloat(massVal);
+  `twoM = 2.0 × M;
+  `gFn = { List(Any)`xs ~>> List(List(Any)) :
+    `r = xs.at(1);
+    `th = xs.at(2);
+    `f = polySub(1.0, polyDiv(twoM, r));
+    `r2 = polyMul(r, r);
+    `sth = polySin(th);
+    `g00 = f;
+    `g11 = polyNeg(polyDiv(1.0, f));
+    `g22 = polyNeg(r2);
+    `g33 = polyNeg(polyMul(r2, polyMul(sth, sth)));
+    [
+      [g00, 0.0, 0.0, 0.0],
+      [0.0, g11, 0.0, 0.0],
+      [0.0, 0.0, g22, 0.0],
+      [0.0, 0.0, 0.0, g33]
+    ]
+  };
+  makeManifold("Schwarzschild(M=" + floatFormat(M) + ")", 4, gFn, [1, 0 - 1, 0 - 1, 0 - 1])
+};
+
+%^export all

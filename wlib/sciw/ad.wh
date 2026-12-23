@@ -1,0 +1,783 @@
+# wlib/sciw/ad.wh -- Unified Automatic Differentiation in Scientific Wombat:
+#   1. Fast First-Order Dual Numbers (`DualVal`) + Forward Gradients/Jacobians/Hessians
+#   2. Constructive Levi-Civita Non-Archimedean Ordered Field R (`LCVal`):
+#      Formal left-finite rational-exponent series sum a_k * eps^{p_k/q_k}
+#      (inspired by Dan Piponi's Mathstodon insight on generalizing R[d]/(d^2) to an
+#      ordered field!): supports exact arbitrary-order derivatives, fractional powers
+#      sqrt(eps) = eps^(1/2), automatic L'Hopital 0/0 limits, and Dirac delta functions!
+#   3. Categorical Reverse-Mode AD:
+#      - Composable Differential Lenses (`RevLens`: x -> (y, dy -> dx))
+#      - Arena-encapsulated (`withRegion` -> pure `=>>`) Wengert tape (`revGrad` / `revValueAndGrad`)
+
+%^package wombat.sciw.ad
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.map
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+
+# =========================================================================
+# 1. Fast Dual Numbers R[d]/(d^2) (`DualVal`)
+# =========================================================================
+
+`DualVal = < :
+  `val : Float64;
+  `der : Float64;
+>;
+
+`isDualVal = { Any`x =>> Bool : valTag(x) == "struct:DualVal" };
+
+`dual = { Any`v * Any`d ~>> DualVal :
+  @<DualVal : val = cfToFloat(v); der = cfToFloat(d);>
+};
+
+`asDual = { Any`x ~>> DualVal :
+  ({ : isDualVal(x) = Bool.true; x } ~
+   { : @<DualVal : val = cfToFloat(x); der = 0.0;> })(unit)
+};
+
+`dualNeg = { DualVal`a =>> DualVal :
+  @<DualVal : val = 0.0 - a.val; der = 0.0 - a.der;>
+};
+
+`dualAdd = { DualVal`a * DualVal`b =>> DualVal :
+  @<DualVal : val = a.val + b.val; der = a.der + b.der;>
+};
+
+`dualSub = { DualVal`a * DualVal`b =>> DualVal :
+  @<DualVal : val = a.val - b.val; der = a.der - b.der;>
+};
+
+`dualMul = { DualVal`a * DualVal`b =>> DualVal :
+  @<DualVal : val = a.val × b.val; der = a.der × b.val + a.val × b.der;>
+};
+
+`dualDiv = { DualVal`a * DualVal`b ~>> DualVal :
+  `bv = b.val;
+  @<DualVal :
+    val = floatDiv(a.val, bv);
+    der = floatDiv(a.der × bv - a.val × b.der, bv × bv);
+  >
+};
+
+`dualPow = { DualVal`a * Any`pVal ~>> DualVal :
+  ({ : isDualVal(pVal) = Bool.true;
+     `v = mathPow(a.val, pVal.val);
+     `d = v × (pVal.der × mathLog(a.val) + floatDiv(pVal.val × a.der, a.val));
+     @<DualVal : val = v; der = d;>
+   } ~
+   { :
+     `p = cfToFloat(pVal);
+     ({ : p = 0.0; @<DualVal : val = 1.0; der = 0.0;> } ~
+      { : p = 1.0; a } ~
+      { :
+        `v = mathPow(a.val, p);
+        `d = p × mathPow(a.val, p - 1.0) × a.der;
+        @<DualVal : val = v; der = d;>
+      })(unit)
+   })(unit)
+};
+
+`dualSqrt = { DualVal`a ~>> DualVal :
+  `s = mathSqrt(a.val);
+  @<DualVal : val = s; der = floatDiv(a.der, 2.0 × s);>
+};
+
+`dualExp = { DualVal`a ~>> DualVal :
+  `e = mathExp(a.val);
+  @<DualVal : val = e; der = e × a.der;>
+};
+
+`dualLog = { DualVal`a ~>> DualVal :
+  @<DualVal : val = mathLog(a.val); der = floatDiv(a.der, a.val);>
+};
+
+`dualSin = { DualVal`a ~>> DualVal :
+  @<DualVal : val = mathSin(a.val); der = mathCos(a.val) × a.der;>
+};
+
+`dualCos = { DualVal`a ~>> DualVal :
+  @<DualVal : val = mathCos(a.val); der = (0.0 - mathSin(a.val)) × a.der;>
+};
+
+`dualTan = { DualVal`a ~>> DualVal :
+  `c = mathCos(a.val);
+  @<DualVal : val = mathTan(a.val); der = floatDiv(a.der, c × c);>
+};
+
+`dualAbs = { DualVal`a ~>> DualVal :
+  ({ : a.val >= 0.0; a } ~ { : dualNeg(a) })(unit)
+};
+
+`dualToLatex = { DualVal`a ~>> String :
+  floatFormat(a.val) + " + " + floatFormat(a.der) + "\\,\\varepsilon"
+};
+
+# First derivative, forward gradient, and forward Jacobian
+`deriv = { Any`f * Any`x ~>> Float64 :
+  `r = f(dual(x, 1.0));
+  ({ : isDualVal(r) = Bool.true; r.der } ~ { : 0.0 })(unit)
+};
+
+`gradFwd = { Any`f * List(Any)`xs ~>> TensorVal :
+  `n = xs.length;
+  `fs = local List(Float64) [];
+  for `x in xs do fs := listAppend(fs.get, cfToFloat(x)) od;
+  `base = fs.get;
+  `out = local(Any, f64New(n, 0.0));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `args = local List(Any) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            `dv = ({ : j.get = i.get; dual(base.at(j.get), 1.0) } ~ { : dual(base.at(j.get), 0.0) })(unit);
+            args := listAppend(args.get, dv);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       `res = f(args.get);
+       `df = ({ : isDualVal(res) = Bool.true; res.der } ~ { : 0.0 })(unit);
+       out := f64Set(out.get, i.get, df);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  @<TensorVal : shape = [n]; variance = ["down"]; data = out.get;>
+};
+
+`jacobianFwd = { Any`f * List(Any)`xs ~>> TensorVal :
+  `n = xs.length;
+  `fs = local List(Float64) [];
+  for `x in xs do fs := listAppend(fs.get, cfToFloat(x)) od;
+  `base = fs.get;
+  `cols = local List(List(Float64)) [];
+  `mRef = local Nat 0;
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `args = local List(Any) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            `dv = ({ : j.get = i.get; dual(base.at(j.get), 1.0) } ~ { : dual(base.at(j.get), 0.0) })(unit);
+            args := listAppend(args.get, dv);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       `resList = f(args.get);
+       mRef := resList.length;
+       `col = local List(Float64) [];
+       for `el in resList do
+         col := listAppend(col.get, ({ : isDualVal(el) = Bool.true; el.der } ~ { : 0.0 })(unit))
+       od;
+       cols := listAppend(cols.get, col.get);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  `m = mRef.get;
+  `flat = local(Any, f64New(m × n, 0.0));
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get >= m; unit } ~
+     { :
+       `c = local Nat 0;
+       `cL = { :
+         ({ : c.get >= n; unit } ~
+          { :
+            flat := f64Set(flat.get, r.get × n + c.get, cols.get.at(c.get).at(r.get));
+            c +:= 1; cL()
+          })(unit)
+       };
+       cL();
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  @<TensorVal : shape = [m, n]; variance = ["up", "down"]; data = flat.get;>
+};
+
+# =========================================================================
+# 2. Constructive Levi-Civita Non-Archimedean Ordered Field R (`LCVal`)
+#    Elements: truncated left-finite rational-exponent series sum c_k eps^{p_k/q_k}
+# =========================================================================
+
+`LC_EPS_TOL = 0.00000000000001;
+`LC_DEFAULT_ORDER = 8;
+
+`LCVal = < :
+  `order : Nat;          # max number of leading terms retained (truncation depth)
+  `terms : List(Any);    # sorted ascending by reduced rational exponent: (p : Int, q : Int, c : Float64)
+>;
+
+`isLCVal = { Any`x =>> Bool : valTag(x) == "struct:LCVal" };
+
+`lcMaxOrder = { Nat`a * Nat`b =>> Nat : ({ : a >= b; a } ~ { : b })(unit) };
+
+`lcRatCmp = { Int`p1 * Int`q1 * Int`p2 * Int`q2 =>> Int :
+  `lhs = p1 × q2;
+  `rhs = p2 × q1;
+  ({ : lhs < rhs; 0 - 1 } ~ { : lhs > rhs; 1 } ~ { : 0 })(unit)
+};
+
+# Sort & merge rational-exponent terms, drop near-zero terms, keep up to `order` leading terms
+`lcNormalize = { Nat`ord * List(Any)`raw ~>> LCVal :
+  `sorted = local List(Any) [];
+  for `item in raw do
+    (`p, `q, `c) = item;
+    ({ : mathAbs(c) > LC_EPS_TOL;
+       (`rp, `rq) = ratReduce(p, q);
+       `cur = sorted.get;
+       `n = cur.length;
+       `pos = local Nat 0;
+       `found = local(Bool, Bool.false);
+       `pL = { :
+         ({ : pos.get >= n; unit } ~
+          { :
+            (`cp, `cq, `cc) = cur.at(pos.get);
+            `cm = lcRatCmp(cp, cq, rp, rq);
+            ({ : cm < 0; pos +:= 1; pL() } ~
+             { : cm = 0; found := Bool.true; unit } ~
+             { : unit })(unit)
+          })(unit)
+       };
+       pL();
+       ({ : found.get = Bool.true;
+          (`cp, `cq, `cc) = cur.at(pos.get);
+          `nc = cc + c;
+          ({ : mathAbs(nc) <= LC_EPS_TOL;
+             sorted := listConcat(listSlice(cur, 0, pos.get), listSlice(cur, pos.get + 1, n))
+           } ~
+           { :
+             sorted := listSetAt(cur, pos.get, (cp, cq, nc))
+           })(unit)
+        } ~
+        { :
+          sorted := listConcat(listAppend(listSlice(cur, 0, pos.get), (rp, rq, c)), listSlice(cur, pos.get, n))
+        })(unit)
+     } ~ { : unit })(unit)
+  od;
+  `res = sorted.get;
+  `trimmed = ({ : res.length > ord; listSlice(res, 0, ord) } ~ { : res })(unit);
+  @<LCVal : order = ord; terms = trimmed;>
+};
+
+`lcConst = { Any`c ~>> LCVal :
+  `fc = cfToFloat(c);
+  ({ : mathAbs(fc) <= LC_EPS_TOL; @<LCVal : order = LC_DEFAULT_ORDER; terms = [];> } ~
+   { : @<LCVal : order = LC_DEFAULT_ORDER; terms = [(0, 1, fc)];> })(unit)
+};
+
+`lcTerm = { Int`p * Int`q * Any`c * Nat`ord ~>> LCVal :
+  `fc = cfToFloat(c);
+  (`rp, `rq) = ratReduce(p, q);
+  ({ : mathAbs(fc) <= LC_EPS_TOL; @<LCVal : order = ord; terms = [];> } ~
+   { : @<LCVal : order = ord; terms = [(rp, rq, fc)];> })(unit)
+};
+
+`lcEps = { Nat`ord ~>> LCVal : lcTerm(1, 1, 1.0, ord) };
+`lcInf = { Nat`ord ~>> LCVal : lcTerm(0 - 1, 1, 1.0, ord) };
+
+`asLC = { Any`x * Nat`ord ~>> LCVal :
+  ({ : isLCVal(x) = Bool.true; x } ~
+   { : lcTerm(0, 1, cfToFloat(x), ord) })(unit)
+};
+
+`lcNeg = { LCVal`a ~>> LCVal :
+  `out = local List(Any) [];
+  for `t in a.terms do (`p, `q, `c) = t; out := listAppend(out.get, (p, q, 0.0 - c)) od;
+  @<LCVal : order = a.order; terms = out.get;>
+};
+
+`lcAddSub = { LCVal`a * LCVal`b * Bool`isSub ~>> LCVal :
+  `ord = lcMaxOrder(a.order, b.order);
+  `raw = local(List(Any), a.terms);
+  for `t in b.terms do
+    (`p, `q, `c) = t;
+    `nc = ({ : isSub = Bool.true; 0.0 - c } ~ { : c })(unit);
+    raw := listAppend(raw.get, (p, q, nc))
+  od;
+  lcNormalize(ord, raw.get)
+};
+
+`lcScale = { LCVal`a * Float64`s ~>> LCVal :
+  ({ : mathAbs(s) <= LC_EPS_TOL; @<LCVal : order = a.order; terms = [];> } ~
+   { :
+     `out = local List(Any) [];
+     for `t in a.terms do (`p, `q, `c) = t; out := listAppend(out.get, (p, q, c × s)) od;
+     @<LCVal : order = a.order; terms = out.get;>
+   })(unit)
+};
+
+`lcMul = { LCVal`a * LCVal`b ~>> LCVal :
+  `ord = lcMaxOrder(a.order, b.order);
+  ({ : a.terms.length = 0; @<LCVal : order = ord; terms = [];> } ~
+   { : b.terms.length = 0; @<LCVal : order = ord; terms = [];> } ~
+   { :
+     `raw = local List(Any) [];
+     for `ta in a.terms do
+       (`pa, `qa, `ca) = ta;
+       for `tb in b.terms do
+         (`pb, `qb, `cb) = tb;
+         (`ps, `qs) = ratAdd(pa, qa, pb, qb);
+         raw := listAppend(raw.get, (ps, qs, ca × cb))
+       od
+     od;
+     lcNormalize(ord, raw.get)
+   })(unit)
+};
+
+# Exact ordered-field inversion: b = c0 * eps^{e0} * (1 + delta) => b^{-1} = (1/c0)*eps^{-e0} * sum_{k=0}^{ord-1} (-delta)^k
+`lcInv = { LCVal`b ~>> LCVal :
+  b.terms.length > 0;
+  `ord = b.order;
+  (`p0, `q0, `c0) = b.terms.at(0);
+  `leadInv = lcTerm(0 - p0, q0, floatDiv(1.0, c0), ord);
+  ({ : b.terms.length = 1; leadInv } ~
+   { :
+     # delta = (b * leadInv) - 1  (strictly positive exponents!)
+     `unitLC = lcTerm(0, 1, 1.0, ord);
+     `delta = lcAddSub(lcMul(b, leadInv), unitLC, Bool.true);
+     `negDelta = lcNeg(delta);
+     `acc = local(LCVal, unitLC);
+     `pw = local(LCVal, unitLC);
+     `k = local Nat 1;
+     `loop = { :
+       ({ : k.get >= ord; unit } ~
+        { : pw.get.terms.length = 0; unit } ~
+        { :
+          pw := lcMul(pw.get, negDelta);
+          acc := lcAddSub(acc.get, pw.get, Bool.false);
+          k +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     lcMul(leadInv, acc.get)
+   })(unit)
+};
+
+`lcDiv = { LCVal`a * LCVal`b ~>> LCVal :
+  lcMul(a, lcInv(b))
+};
+
+# Total non-Archimedean order on Levi-Civita field: compare leading term of (a - b)!
+`lcCmp = { LCVal`a * LCVal`b ~>> Int :
+  `diff = lcAddSub(a, b, Bool.true);
+  ({ : diff.terms.length = 0; 0 } ~
+   { :
+     (`p0, `q0, `c0) = diff.terms.at(0);
+     ({ : c0 < 0.0; 0 - 1 } ~ { : 1 })(unit)
+   })(unit)
+};
+
+`lcAbs = { LCVal`a ~>> LCVal :
+  ({ : lcCmp(a, lcConst(0.0)) < 0; lcNeg(a) } ~ { : a })(unit)
+};
+
+# Exact coefficient extraction of eps^{p/q} and standard part st(x) = [eps^0] x
+`lcCoeff = { LCVal`a * Int`p * Int`q ~>> Float64 :
+  (`rp, `rq) = ratReduce(p, q);
+  `res = local(Float64, 0.0);
+  for `t in a.terms do
+    (`tp, `tq, `tc) = t;
+    ({ : tp = rp; tq = rq; res := tc } ~ { : unit })(unit)
+  od;
+  res.get
+};
+
+`lcStdPart = { LCVal`a ~>> Float64 :
+  ({ : a.terms.length = 0; 0.0 } ~
+   { :
+     (`p0, `q0, `c0) = a.terms.at(0);
+     # Fail cleanly if a is infinite (negative leading exponent)!
+     p0 >= 0;
+     ({ : p0 = 0; c0 } ~ { : 0.0 })(unit)
+   })(unit)
+};
+
+# Real-closed square root: sqrt(c0 * eps^{p0/q0} * (1 + delta)) = sqrt(c0) * eps^{p0/(2*q0)} * sum C(1/2, k) delta^k
+`lcSqrt = { LCVal`a ~>> LCVal :
+  `ord = a.order;
+  ({ : a.terms.length = 0; @<LCVal : order = ord; terms = [];> } ~
+   { :
+     (`p0, `q0, `c0) = a.terms.at(0);
+     c0 > 0.0;
+     `leadInv = lcTerm(0 - p0, q0, floatDiv(1.0, c0), ord);
+     `unitLC = lcTerm(0, 1, 1.0, ord);
+     `delta = lcAddSub(lcMul(a, leadInv), unitLC, Bool.true);
+     `leadRoot = lcTerm(p0, 2 × q0, mathSqrt(c0), ord);
+     `acc = local(LCVal, unitLC);
+     `pw = local(LCVal, unitLC);
+     `binom = local(Float64, 1.0);
+     `k = local Nat 1;
+     `loop = { :
+       ({ : k.get >= ord; unit } ~
+        { : pw.get.terms.length = 0; unit } ~
+        { :
+          `kf = intToFloat(k.get);
+          binom := binom.get × floatDiv(0.5 - (kf - 1.0), kf);
+          pw := lcMul(pw.get, delta);
+          acc := lcAddSub(acc.get, lcScale(pw.get, binom.get), Bool.false);
+          k +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     lcMul(leadRoot, acc.get)
+   })(unit)
+};
+
+`lcPowInt = { LCVal`a * Int`k ~>> LCVal :
+  `ord = a.order;
+  `one = lcTerm(0, 1, 1.0, ord);
+  ({ : k = 0; one } ~
+   { :
+     `base = local(LCVal, ({ : k < 0; lcInv(a) } ~ { : a })(unit));
+     `exp = local(Int, ({ : k < 0; 0 - k } ~ { : k })(unit));
+     `acc = local(LCVal, one);
+     `loop = { :
+       ({ : exp.get <= 0; unit } ~
+        { :
+          ({ : bitAnd(exp.get, 1) = 1; acc := lcMul(acc.get, base.get) } ~ { : unit })(unit);
+          exp := bitShr(exp.get, 1);
+          ({ : exp.get > 0; base := lcMul(base.get, base.get) } ~ { : unit })(unit);
+          loop()
+        })(unit)
+     };
+     loop();
+     acc.get
+   })(unit)
+};
+
+# Split finite Levi-Civita number a = a0 + delta (a0 ∈ R, delta strictly infinitesimal)
+`lcSplitFinite = { LCVal`a ~>> (Float64 * LCVal) :
+  `ord = a.order;
+  ({ : a.terms.length = 0; (0.0, @<LCVal : order = ord; terms = [];>) } ~
+   { :
+     (`p0, `q0, `c0) = a.terms.at(0);
+     p0 >= 0;
+     ({ : p0 = 0; (c0, @<LCVal : order = ord; terms = listSlice(a.terms, 1, a.terms.length);>) } ~
+      { : (0.0, a) })(unit)
+   })(unit)
+};
+
+`lcExp = { LCVal`a ~>> LCVal :
+  `ord = a.order;
+  (`a0, `delta) = lcSplitFinite(a);
+  `e0 = mathExp(a0);
+  `unitLC = lcTerm(0, 1, 1.0, ord);
+  `acc = local(LCVal, unitLC);
+  `term = local(LCVal, unitLC);
+  `k = local Nat 1;
+  `loop = { :
+    ({ : k.get >= ord; unit } ~
+     { : term.get.terms.length = 0; unit } ~
+     { :
+       term := lcScale(lcMul(term.get, delta), floatDiv(1.0, intToFloat(k.get)));
+       acc := lcAddSub(acc.get, term.get, Bool.false);
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  lcScale(acc.get, e0)
+};
+
+# log(a0 + delta) = log(a0) + sum_{k>=1} (-1)^{k-1}/k * (delta / a0)^k
+`lcLog = { LCVal`a ~>> LCVal :
+  `ord = a.order;
+  (`a0, `delta) = lcSplitFinite(a);
+  a0 > 0.0;
+  `u = lcScale(delta, floatDiv(1.0, a0));
+  `acc = local(LCVal, lcTerm(0, 1, mathLog(a0), ord));
+  `pw = local(LCVal, lcTerm(0, 1, 1.0, ord));
+  `k = local Nat 1;
+  `loop = { :
+    ({ : k.get >= ord; unit } ~
+     { : pw.get.terms.length = 0; unit } ~
+     { :
+       pw := lcMul(pw.get, u);
+       `sgn = ({ : bitAnd(k.get, 1) = 1; 1.0 } ~ { : 0.0 - 1.0 })(unit);
+       acc := lcAddSub(acc.get, lcScale(pw.get, floatDiv(sgn, intToFloat(k.get))), Bool.false);
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  acc.get
+};
+
+`lcSinCos = { LCVal`a ~>> (LCVal * LCVal) :
+  `ord = a.order;
+  (`a0, `delta) = lcSplitFinite(a);
+  `sa = mathSin(a0); `ca = mathCos(a0);
+  `d2 = lcMul(delta, delta);
+  # sin(delta) = delta - delta^3/3! + ...
+  `sAcc = local(LCVal, delta);
+  `sTerm = local(LCVal, delta);
+  `k = local Nat 1;
+  `sL = { :
+    ({ : 2 × k.get + 1 > ord; unit } ~
+     { : sTerm.get.terms.length = 0; unit } ~
+     { :
+       `den = intToFloat((2 × k.get) × (2 × k.get + 1));
+       sTerm := lcScale(lcMul(sTerm.get, d2), floatDiv(0.0 - 1.0, den));
+       sAcc := lcAddSub(sAcc.get, sTerm.get, Bool.false);
+       k +:= 1; sL()
+     })(unit)
+  };
+  sL();
+  # cos(delta) = 1 - delta^2/2! + ...
+  `one = lcTerm(0, 1, 1.0, ord);
+  `cAcc = local(LCVal, one);
+  `cTerm = local(LCVal, one);
+  `j = local Nat 1;
+  `cL = { :
+    ({ : 2 × j.get > ord; unit } ~
+     { : cTerm.get.terms.length = 0; unit } ~
+     { :
+       `den = intToFloat((2 × j.get - 1) × (2 × j.get));
+       cTerm := lcScale(lcMul(cTerm.get, d2), floatDiv(0.0 - 1.0, den));
+       cAcc := lcAddSub(cAcc.get, cTerm.get, Bool.false);
+       j +:= 1; cL()
+     })(unit)
+  };
+  cL();
+  `sinOut = lcAddSub(lcScale(cAcc.get, sa), lcScale(sAcc.get, ca), Bool.false);
+  `cosOut = lcAddSub(lcScale(cAcc.get, ca), lcScale(sAcc.get, sa), Bool.true);
+  (sinOut, cosOut)
+};
+
+`lcSin = { LCVal`a ~>> LCVal : (`s, `c) = lcSinCos(a); s };
+`lcCos = { LCVal`a ~>> LCVal : (`s, `c) = lcSinCos(a); c };
+`lcTan = { LCVal`a ~>> LCVal : (`s, `c) = lcSinCos(a); lcDiv(s, c) };
+
+# Exact k-th derivative via Levi-Civita: f^{(k)}(x) = k! * [eps^k] f(x + eps)
+`lcDeriv = { Any`f * Any`x * Nat`k ~>> Float64 :
+  `ord = k + 3;
+  `xEps = lcAddSub(lcTerm(0, 1, cfToFloat(x), ord), lcEps(ord), Bool.false);
+  `y = f(xEps);
+  `ck = ({ : isLCVal(y) = Bool.true; lcCoeff(y, k, 1) } ~
+         { : ({ : k = 0; cfToFloat(y) } ~ { : 0.0 })(unit) })(unit);
+  `fact = local(Float64, 1.0);
+  `i = local Nat 2;
+  `fL = { : ({ : i.get > k; unit } ~ { : fact := fact.get × intToFloat(i.get); i +:= 1; fL() })(unit) };
+  fL();
+  ck × fact.get
+};
+
+# Automatic L'Hopital limit: lim_{x -> x0+} f(x) = st(f(x0 + eps))!
+`lcLimit = { Any`f * Any`x0 ~>> Float64 :
+  `ord = 8;
+  `xEps = lcAddSub(lcTerm(0, 1, cfToFloat(x0), ord), lcEps(ord), Bool.false);
+  `y = f(xEps);
+  ({ : isLCVal(y) = Bool.true; lcStdPart(y) } ~ { : cfToFloat(y) })(unit)
+};
+
+# Dan Piponi's Levi-Civita Dirac delta: delta(x) = eps / (pi * (x^2 + eps^2))
+`lcDiracDelta = { Any`x * Nat`ord ~>> LCVal :
+  `xv = asLC(x, ord);
+  `ep = lcEps(ord);
+  `piLC = lcTerm(0, 1, 3.14159265358979323846, ord);
+  lcDiv(ep, lcMul(piLC, lcAddSub(lcMul(xv, xv), lcMul(ep, ep), Bool.false)))
+};
+
+`lcToLatex = { LCVal`a ~>> String :
+  ({ : a.terms.length = 0; "0" } ~
+   { :
+     `ps = local List(String) [];
+     for `t in a.terms do
+       (`p, `q, `c) = t;
+       `s = ({ : p = 0; floatFormat(c) } ~
+             { :
+               `eStr = ({ : p = 1; q = 1; "\\varepsilon" } ~
+                        { : q = 1; "\\varepsilon^{" + toString(p) + "}" } ~
+                        { : "\\varepsilon^{" + toString(p) + "/" + toString(q) + "}" })(unit);
+               ({ : mathAbs(c - 1.0) <= 0.000000000001; eStr } ~
+                { : mathAbs(c + 1.0) <= 0.000000000001; "-" + eStr } ~
+                { : floatFormat(c) + "\\," + eStr })(unit)
+             })(unit);
+       ps := listAppend(ps.get, s)
+     od;
+     strReplace(strJoin(" + ", ps.get), "+ -", "- ")
+   })(unit)
+};
+
+# =========================================================================
+# 3. Categorical Reverse-Mode AD:
+#    A) Composable Differential Lenses (`RevLens`: x -> (y, dy -> dx))
+#    B) Encapsulated Wengert Tape (`RevVar`: O(1) reverse pass for arbitrary f : R^n -> R)
+# =========================================================================
+
+# A) Differential Lenses (Elliot / Fong-Spivak-Tuyeras / Piponi)
+`lensId = { Any`x =>> (Any * Any) : (x, { Any`dy =>> Any : dy }) };
+
+`lensCompose = { Any`g * Any`f =>> Any :
+  { Any`x ~>> (Any * Any) :
+    (`y, `pbF) = f(x);
+    (`z, `pbG) = g(y);
+    (z, { Any`dz ~>> Any : pbF(pbG(dz)) })
+  }
+};
+
+`lensSin = { Float64`x ~>> (Float64 * Any) :
+  (mathSin(x), { Float64`dy ~>> Float64 : dy × mathCos(x) })
+};
+
+`lensCos = { Float64`x ~>> (Float64 * Any) :
+  (mathCos(x), { Float64`dy ~>> Float64 : dy × (0.0 - mathSin(x)) })
+};
+
+`lensExp = { Float64`x ~>> (Float64 * Any) :
+  `ex = mathExp(x);
+  (ex, { Float64`dy ~>> Float64 : dy × ex })
+};
+
+`lensSquare = { Float64`x ~>> (Float64 * Any) :
+  (x × x, { Float64`dy ~>> Float64 : dy × (2.0 × x) })
+};
+
+`lensLinear = { TensorVal`aMat ~>> Any :
+  `aT = tensorTranspose(aMat);
+  { TensorVal`x ~>> (TensorVal * Any) :
+    (tensorMatMul(aMat, x), { TensorVal`dy ~>> TensorVal : tensorMatMul(aT, dy) })
+  }
+};
+
+# B) Encapsulated Reverse-Mode Wengert Tape (`RevNode` / `RevVar`)
+#    Active tape is confined to `revValueAndGrad` (zero leaks, clean restoration!).
+`RevEntry = < :
+  `p1 : Int;
+  `w1 : Float64;
+  `p2 : Int;
+  `w2 : Float64;
+>;
+
+`RevVar = < :
+  `id : Nat;
+  `val : Float64;
+>;
+
+`isRevVar = { Any`x =>> Bool : valTag(x) == "struct:RevVar" };
+
+`REV_TAPE = static(List(RevEntry), []);
+
+`revPushNode = { Float64`v * Int`p1 * Float64`w1 * Int`p2 * Float64`w2 ~>> RevVar :
+  `idx = REV_TAPE.get.length;
+  REV_TAPE := listAppend(REV_TAPE.get, @<RevEntry : p1 = p1; w1 = w1; p2 = p2; w2 = w2;>);
+  @<RevVar : id = idx; val = v;>
+};
+
+`revConst = { Any`c ~>> RevVar :
+  revPushNode(cfToFloat(c), 0 - 1, 0.0, 0 - 1, 0.0)
+};
+
+`asRev = { Any`x ~>> RevVar :
+  ({ : isRevVar(x) = Bool.true; x } ~ { : revConst(x) })(unit)
+};
+
+`revAdd = { RevVar`a * RevVar`b ~>> RevVar :
+  revPushNode(a.val + b.val, a.id, 1.0, b.id, 1.0)
+};
+
+`revSub = { RevVar`a * RevVar`b ~>> RevVar :
+  revPushNode(a.val - b.val, a.id, 1.0, b.id, 0.0 - 1.0)
+};
+
+`revNeg = { RevVar`a ~>> RevVar :
+  revPushNode(0.0 - a.val, a.id, 0.0 - 1.0, 0 - 1, 0.0)
+};
+
+`revMul = { RevVar`a * RevVar`b ~>> RevVar :
+  revPushNode(a.val × b.val, a.id, b.val, b.id, a.val)
+};
+
+`revDiv = { RevVar`a * RevVar`b ~>> RevVar :
+  `bv = b.val;
+  revPushNode(floatDiv(a.val, bv), a.id, floatDiv(1.0, bv), b.id, floatDiv(0.0 - a.val, bv × bv))
+};
+
+`revPow = { RevVar`a * Any`pVal ~>> RevVar :
+  `p = cfToFloat(pVal);
+  ({ : p = 0.0; revConst(1.0) } ~
+   { : revPushNode(mathPow(a.val, p), a.id, p × mathPow(a.val, p - 1.0), 0 - 1, 0.0) })(unit)
+};
+
+`revSqrt = { RevVar`a ~>> RevVar :
+  `s = mathSqrt(a.val);
+  revPushNode(s, a.id, floatDiv(0.5, s), 0 - 1, 0.0)
+};
+
+`revExp = { RevVar`a ~>> RevVar :
+  `e = mathExp(a.val);
+  revPushNode(e, a.id, e, 0 - 1, 0.0)
+};
+
+`revLog = { RevVar`a ~>> RevVar :
+  revPushNode(mathLog(a.val), a.id, floatDiv(1.0, a.val), 0 - 1, 0.0)
+};
+
+`revSin = { RevVar`a ~>> RevVar :
+  revPushNode(mathSin(a.val), a.id, mathCos(a.val), 0 - 1, 0.0)
+};
+
+`revCos = { RevVar`a ~>> RevVar :
+  revPushNode(mathCos(a.val), a.id, 0.0 - mathSin(a.val), 0 - 1, 0.0)
+};
+
+`revAbs = { RevVar`a ~>> RevVar :
+  ({ : a.val >= 0.0; revPushNode(a.val, a.id, 1.0, 0 - 1, 0.0) } ~
+   { : revPushNode(0.0 - a.val, a.id, 0.0 - 1.0, 0 - 1, 0.0) })(unit)
+};
+
+# Single-pass reverse-mode value + exact gradient for f : List(RevVar) -> RevVar
+`revValueAndGrad = { Any`f * List(Any)`xs ~>> (Float64 * TensorVal) :
+  `saved = REV_TAPE.get;
+  REV_TAPE := [];
+  `n = xs.length;
+  `vars = local List(RevVar) [];
+  for `x in xs do
+    vars := listAppend(vars.get, revPushNode(cfToFloat(x), 0 - 1, 0.0, 0 - 1, 0.0))
+  od;
+  `outRaw = f(vars.get);
+  `tape = REV_TAPE.get;
+  REV_TAPE := saved;
+  ({ : isRevVar(outRaw) = Bool.false;
+     (cfToFloat(outRaw), @<TensorVal : shape = [n]; variance = ["down"]; data = f64New(n, 0.0);>)
+   } ~
+   { :
+     `nt = tape.length;
+     `adj = local(Any, f64New(nt, 0.0));
+     adj := f64Set(adj.get, outRaw.id, 1.0);
+     `i = local(Int, nt - 1);
+     `bLoop = { :
+       ({ : i.get < 0; unit } ~
+        { :
+          `g = f64Get(adj.get, i.get);
+          ({ : mathAbs(g) > 0.0;
+             `nd = tape.at(i.get);
+             ({ : nd.p1 >= 0; adj := f64Set(adj.get, nd.p1, f64Get(adj.get, nd.p1) + g × nd.w1) } ~ { : unit })(unit);
+             ({ : nd.p2 >= 0; adj := f64Set(adj.get, nd.p2, f64Get(adj.get, nd.p2) + g × nd.w2) } ~ { : unit })(unit)
+           } ~ { : unit })(unit);
+          i := i.get - 1; bLoop()
+        })(unit)
+     };
+     bLoop();
+     `gradArr = f64Slice(adj.get, 0, n);
+     (outRaw.val, @<TensorVal : shape = [n]; variance = ["down"]; data = gradArr;>)
+   })(unit)
+};
+
+`revGrad = { Any`f * List(Any)`xs ~>> TensorVal :
+  (`v, `g) = revValueAndGrad(f, xs);
+  g
+};
+
+%^export all

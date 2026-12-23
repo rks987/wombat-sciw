@@ -7,8 +7,13 @@
 %^import wombat.std.list
 %^import wombat.std.math
 %^import wombat.sciw.rat
+%^import wombat.sciw.interval
 %^import wombat.sciw.linalg
+%^import wombat.sciw.space
 %^import wombat.sciw.ga
+%^import wombat.sciw.ga_ext
+%^import wombat.sciw.ad
+%^import wombat.sciw.cas
 %^import wombat.sciw.torsor
 %^import wombat.sciw.sym
 
@@ -52,8 +57,14 @@
       { : "\\text{" + latexEscapeText(v) + "}" })(unit)
    } ~
    { : t = "struct:CFrac"; cfToLatex(v, Bool.true) } ~
+   { : t = "struct:IntervalVal"; ivToLatex(v) } ~
+   { : t = "struct:DualVal"; dualToLatex(v) } ~
+   { : t = "struct:LCVal"; lcToLatex(v) } ~
+   { : t = "struct:SymVal"; symToLatex(v) } ~
    { : t = "struct:ExactMV"; exactMVToLatex(v) } ~
    { : t = "struct:FloatMV"; floatMVToLatex(v) } ~
+   { : t = "struct:SpaceMV"; smvToLatex(v) } ~
+   { : t = "struct:ChainVal"; chainToLatex(v) } ~
    { : t = "struct:OscExpr"; oscToLatex(v) } ~
    { : t = "struct:VirExpr"; virToLatex(v) } ~
    { : t = "struct:TensorVal";
@@ -98,6 +109,18 @@
    } ~
    { : t = "struct:AffineScalar";
      "\\mathrm{" + latexEscapeText(v.kind) + "}(" + floatFormat(v.val) + ")"
+   } ~
+   { : t = "struct:ManifoldVal";
+     "\\mathcal{M}\\text{(" + latexEscapeText(v.name) + ", }n=" + toString(v.dim) + "\\text{)}"
+   } ~
+   { : t = "struct:FrameBundleVal";
+     "\\mathrm{Fr}(" + latexEscapeText(v.manifold.name) + ")"
+   } ~
+   { : t = "struct:ChartVal";
+     "\\varphi_{\\text{" + latexEscapeText(v.name) + "}}"
+   } ~
+   { : t = "struct:MeshVal";
+     "\\mathcal{K}_{\\text{" + latexEscapeText(v.name) + "}}(V=" + toString(v.vertices.length) + ",E=" + toString(v.edges.length) + ",F=" + toString(v.faces.length) + ")"
    } ~
    { : t = "list";
      `ps = local List(String) [];

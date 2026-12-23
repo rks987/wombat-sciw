@@ -1,0 +1,319 @@
+# wlib/sciw/space.wh -- Generalized Vector Spaces, Non-Diagonal MetricTensors,
+#                       Dual Spaces V*, Mother Spaces V ⊕ V*, Null Splits &
+#                       Bidirectional Subspace Embeddings (DirectSum.jl Parity)
+#
+# Unifies orthogonal Cl(p,q,r), arbitrary diagonal forms, fully general
+# non-diagonal symmetric MetricTensor(g), explicit null pairs (e_o, e_∞) for
+# CGA / null tetrads, direct sums U ⊕ W, and subspace embeddings U <=>> V.
+
+%^package wombat.sciw.space
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+
+`SpaceVal = < :
+  `dim : Nat;
+  `kind : String;           # "sig" | "diag" | "metric" | "null"
+  `p : Nat;
+  `q : Nat;
+  `r : Nat;
+  `metricData : Any;        # Float64Array (dim x dim) symmetric bilinear form g_ij
+  `invMetricData : Any;     # Float64Array (dim x dim) inverse g^ij (empty if degenerate)
+  `hasInvMetric : Bool;
+  `metricDet : Float64;
+  `isDual : Bool;
+  `labels : List(String);
+  `name : String;
+>;
+
+`SubspaceEmbed = < :
+  `src : SpaceVal;
+  `dst : SpaceVal;
+  `indices : List(Nat);     # maps src basis bit i -> dst basis bit indices[i]
+>;
+
+`isSpaceVal = { Any`x =>> Bool : valTag(x) == "struct:SpaceVal" };
+`isSubspaceEmbed = { Any`x =>> Bool : valTag(x) == "struct:SubspaceEmbed" };
+
+`defaultSpaceLabels = { Nat`dim * Nat`r * Bool`isDual ~>> List(String) :
+  `out = local List(String) [];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= dim; unit } ~
+     { :
+       `idx = ({ : r > 0; toString(i.get) } ~ { : toString(i.get + 1) })(unit);
+       `lbl = ({ : isDual = Bool.true; "e^{" + idx + "}" } ~ { : "e_{" + idx + "}" })(unit);
+       out := listAppend(out.get, lbl);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  out.get
+};
+
+`buildSpaceFromMetricArr = { Nat`dim * String`kind * Nat`p * Nat`q * Nat`r * Any`gArr * Bool`isDual * List(String)`labels * String`name ~>> SpaceVal :
+  `dVal = f64Det(gArr, dim);
+  (`hasInv, `invArr) = ({ : mathAbs(dVal) > 0.0000000000001;
+     (Bool.true, f64Inv(gArr, dim))
+   } ~
+   { : (Bool.false, f64New(0, 0.0)) })(unit);
+  @<SpaceVal :
+    dim = dim;
+    kind = kind;
+    p = p; q = q; r = r;
+    metricData = gArr;
+    invMetricData = invArr;
+    hasInvMetric = hasInv;
+    metricDet = dVal;
+    isDual = isDual;
+    labels = labels;
+    name = name;
+  >
+};
+
+# 1. Orthogonal Signature Space Cl(p, q, r)
+`sigSpace = { Nat`p * Nat`q * Nat`r * String`name ~>> SpaceVal :
+  `dim = p + q + r;
+  `g = local(Any, f64New(dim × dim, 0.0));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= dim; unit } ~
+     { :
+       `m = ({ : r > 0;
+               ({ : i.get < r; 0.0 } ~
+                { : i.get < r + p; 1.0 } ~
+                { : 0.0 - 1.0 })(unit)
+             } ~
+             { : ({ : i.get < p; 1.0 } ~ { : 0.0 - 1.0 })(unit) })(unit);
+       g := f64Set(g.get, i.get × dim + i.get, m);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  buildSpaceFromMetricArr(dim, "sig", p, q, r, g.get, Bool.false, defaultSpaceLabels(dim, r, Bool.false), name)
+};
+
+# 2. Arbitrary Diagonal Form Space D(d_1, ..., d_n)
+`diagSpace = { List(Any)`diagVals * String`name ~>> SpaceVal :
+  `dim = diagVals.length;
+  `g = local(Any, f64New(dim × dim, 0.0));
+  `pCnt = local Nat 0; `qCnt = local Nat 0; `rCnt = local Nat 0;
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= dim; unit } ~
+     { :
+       `v = cfToFloat(diagVals.at(i.get));
+       ({ : v > 0.0000000000001; pCnt +:= 1 } ~
+        { : v < 0.0 - 0.0000000000001; qCnt +:= 1 } ~
+        { : rCnt +:= 1 })(unit);
+       g := f64Set(g.get, i.get × dim + i.get, v);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  buildSpaceFromMetricArr(dim, "diag", pCnt.get, qCnt.get, rCnt.get, g.get, Bool.false, defaultSpaceLabels(dim, 0, Bool.false), name)
+};
+
+# 3. General Non-Diagonal Symmetric MetricTensor(g) Space
+`metricSpace = { TensorVal`gMat * String`name ~>> SpaceVal :
+  gMat.shape.length = 2;
+  `dim = gMat.shape.at(0);
+  gMat.shape.at(1) = dim;
+  tensorIsSymmetric(gMat) = Bool.true;
+  `gArr = f64FromList(gMat.data);
+  # Classify signature via exact symmetric eigenvalues of g!
+  (`evals, `evecs) = f64SymEig(gArr, dim);
+  `pCnt = local Nat 0; `qCnt = local Nat 0; `rCnt = local Nat 0;
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= dim; unit } ~
+     { :
+       `ev = f64Get(evals, i.get);
+       ({ : ev > 0.0000000001; pCnt +:= 1 } ~
+        { : ev < 0.0 - 0.0000000001; qCnt +:= 1 } ~
+        { : rCnt +:= 1 })(unit);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  buildSpaceFromMetricArr(dim, "metric", pCnt.get, qCnt.get, rCnt.get, gArr, Bool.false, defaultSpaceLabels(dim, 0, Bool.false), name)
+};
+
+# 4. Conformal / Null-Split Space: Euclidean/Lorentzian R^{p,q} plus null pair (e_o, e_∞)
+#    with e_o^2 = e_∞^2 = 0 and e_o · e_∞ = -1 (DirectSum.jl S"∞++...∅" layout!)
+`cgaNullSpace = { Nat`p * Nat`q * String`name ~>> SpaceVal :
+  `dim = p + q + 2;
+  `g = local(Any, f64New(dim × dim, 0.0));
+  `labels = local List(String) ["e_o"];
+  `i = local Nat 1;
+  `loop = { :
+    ({ : i.get > p + q; unit } ~
+     { :
+       `sgn = ({ : i.get <= p; 1.0 } ~ { : 0.0 - 1.0 })(unit);
+       g := f64Set(g.get, i.get × dim + i.get, sgn);
+       labels := listAppend(labels.get, "e_{" + toString(i.get) + "}");
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  labels := listAppend(labels.get, "e_{\\infty}");
+  # Off-diagonal hyperbolic null pairing g(e_o, e_∞) = g(e_∞, e_o) = -1
+  g := f64Set(g.get, 0 × dim + (dim - 1), 0.0 - 1.0);
+  g := f64Set(g.get, (dim - 1) × dim + 0, 0.0 - 1.0);
+  buildSpaceFromMetricArr(dim, "null", p + 1, q + 1, 0, g.get, Bool.false, labels.get, name)
+};
+
+# 5. Dual Space V* (uses inverse metric g^{-1} when non-degenerate, else dual labels)
+`dualSpace = { SpaceVal`sp ~>> SpaceVal :
+  `gUse = ({ : sp.hasInvMetric = Bool.true; sp.invMetricData } ~ { : sp.metricData })(unit);
+  `newDual = ({ : sp.isDual = Bool.true; Bool.false } ~ { : Bool.true })(unit);
+  `lbls = defaultSpaceLabels(sp.dim, sp.r, newDual);
+  `nm = ({ : newDual = Bool.true; sp.name + "*" } ~ { : sp.name })(unit);
+  buildSpaceFromMetricArr(sp.dim, sp.kind, sp.p, sp.q, sp.r, gUse, newDual, lbls, nm)
+};
+
+# 6. Direct Sum of Vector Spaces: U ⊕ W (block-diagonal metric g_U ⊕ g_W)
+`directSumSpace2 = { SpaceVal`u * SpaceVal`w ~>> SpaceVal :
+  `du = u.dim; `dw = w.dim; `dt = du + dw;
+  `g = local(Any, f64New(dt × dt, 0.0));
+  `i = local Nat 0;
+  `uL = { :
+    ({ : i.get >= du; unit } ~
+     { :
+       `j = local Nat 0;
+       `uj = { :
+         ({ : j.get >= du; unit } ~
+          { : g := f64Set(g.get, i.get × dt + j.get, f64Get(u.metricData, i.get × du + j.get)); j +:= 1; uj() })(unit)
+       };
+       uj();
+       i +:= 1; uL()
+     })(unit)
+  };
+  uL();
+  `k = local Nat 0;
+  `wL = { :
+    ({ : k.get >= dw; unit } ~
+     { :
+       `l = local Nat 0;
+       `wl = { :
+         ({ : l.get >= dw; unit } ~
+          { : g := f64Set(g.get, (du + k.get) × dt + (du + l.get), f64Get(w.metricData, k.get × dw + l.get)); l +:= 1; wl() })(unit)
+       };
+       wl();
+       k +:= 1; wL()
+     })(unit)
+  };
+  wL();
+  `kind = ({ : u.kind = "sig"; w.kind = "sig"; u.r = 0; w.r = 0; "sig" } ~
+           { : u.kind = "diag"; w.kind = "diag"; "diag" } ~
+           { : "metric" })(unit);
+  `lbls = defaultSpaceLabels(dt, 0, Bool.false);
+  buildSpaceFromMetricArr(dt, kind, u.p + w.p, u.q + w.q, u.r + w.r, g.get, Bool.false, lbls, u.name + " ⊕ " + w.name)
+};
+
+# 7. Mother Space V ⊕ V* with canonical split hyperbolic metric ⟨e_i, e^j⟩ = δ_i^j
+`motherSpace = { SpaceVal`sp ~>> SpaceVal :
+  `n = sp.dim; `dt = 2 × n;
+  `g = local(Any, f64New(dt × dt, 0.0));
+  `lbls = local List(String) [];
+  `i = local Nat 0;
+  `l1 = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       lbls := listAppend(lbls.get, sp.labels.at(i.get));
+       g := f64Set(g.get, i.get × dt + (n + i.get), 1.0);
+       g := f64Set(g.get, (n + i.get) × dt + i.get, 1.0);
+       i +:= 1; l1()
+     })(unit)
+  };
+  l1();
+  `j = local Nat 0;
+  `l2 = { :
+    ({ : j.get >= n; unit } ~
+     { : lbls := listAppend(lbls.get, "e^{" + toString(j.get + 1) + "}"); j +:= 1; l2() })(unit)
+  };
+  l2();
+  buildSpaceFromMetricArr(dt, "metric", n, n, 0, g.get, Bool.false, lbls.get, sp.name + " ⊕ " + sp.name + "*")
+};
+
+# 8. Metric Tensor Matrix Extraction & Musical Isomorphisms (♭ / ♯)
+`spaceMetricMatrix = { SpaceVal`sp ~>> TensorVal :
+  @<TensorVal : shape = [sp.dim, sp.dim]; variance = ["down", "down"]; data = sp.metricData;>
+};
+
+`spaceInvMetricMatrix = { SpaceVal`sp ~>> TensorVal :
+  sp.hasInvMetric = Bool.true;
+  @<TensorVal : shape = [sp.dim, sp.dim]; variance = ["up", "up"]; data = sp.invMetricData;>
+};
+
+`flatVec = { SpaceVal`sp * TensorVal`v ~>> TensorVal :
+  v.shape.length = 1;
+  v.shape.at(0) = sp.dim;
+  `out = f64Gemv((sp.metricData, f64FromList(v.data), sp.dim, sp.dim));
+  @<TensorVal : shape = [sp.dim]; variance = ["down"]; data = out;>
+};
+
+`sharpCovec = { SpaceVal`sp * TensorVal`alpha ~>> TensorVal :
+  sp.hasInvMetric = Bool.true;
+  alpha.shape.length = 1;
+  alpha.shape.at(0) = sp.dim;
+  `out = f64Gemv((sp.invMetricData, f64FromList(alpha.data), sp.dim, sp.dim));
+  @<TensorVal : shape = [sp.dim]; variance = ["up"]; data = out;>
+};
+
+# 9. Subspace Embedding U <=>> V (validates isometric metric preservation on selected indices!)
+`subspaceEmbed = { SpaceVal`src * SpaceVal`dst * List(Nat)`indices ~>> SubspaceEmbed :
+  indices.length = src.dim;
+  `du = src.dim; `dv = dst.dim;
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= du; unit } ~
+     { :
+       `di = indices.at(i.get);
+       di < dv;
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= du; unit } ~
+          { :
+            `dj = indices.at(j.get);
+            `gu = f64Get(src.metricData, i.get × du + j.get);
+            `gv = f64Get(dst.metricData, di × dv + dj);
+            mathAbs(gu - gv) < 0.000000001;
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<SubspaceEmbed : src = src; dst = dst; indices = indices;>
+};
+
+`spaceMetricAt = { SpaceVal`sp * Nat`i * Nat`j ~>> Float64 :
+  f64Get(sp.metricData, i × sp.dim + j)
+};
+
+`spaceBladeLatex = { SpaceVal`sp * Nat`mask ~>> String :
+  ({ : mask = 0; "1" } ~
+   { :
+     `ps = local List(String) [];
+     `i = local Nat 0;
+     `loop = { :
+       ({ : i.get >= sp.dim; unit } ~
+        { :
+          ({ : bitAnd(bitShr(mask, i.get), 1) = 1;
+             ps := listAppend(ps.get, sp.labels.at(i.get))
+           } ~ { : unit })(unit);
+          i +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     strJoin(" \\wedge ", ps.get)
+   })(unit)
+};
+
+%^export all

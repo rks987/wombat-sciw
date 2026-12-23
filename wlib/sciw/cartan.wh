@@ -1,0 +1,1014 @@
+# wlib/sciw/cartan.wh -- Principal FrameBundles, Cartan Moving Frames (θ, ω, Θ, Ω),
+#                        Exact AD/Levi-Civita Christoffel, Riemann, Ricci, Einstein,
+#                        Kretschmann Curvature, Parallel Transport & Geodesics!
+#
+# Delivers the centerpiece of Michael Reed's `Cartan.jl` / `viXra:2505.0100` in
+# Wombat4's native Torsor + Clifford + Levi-Civita AD architecture:
+#   - ZERO finite-difference truncation error: 1st metric derivatives use DualVal AD
+#     and 2nd metric derivatives use our Levi-Civita (ε¹, ε¹⁰) field!
+#   - Cartan's spin connection 1-form ω_μ is represented directly as a Clifford bivector
+#     in spin(p, q) ⊂ Cl(p, q, 0) (connecting GR moving frames directly to `STA`!).
+#   - Parallel transport demonstrates Gauss-Bonnet holonomy on S^2, and `geodesicSolve`
+#     computes exact relativistic Schwarzschild orbits & perihelion precession!
+
+%^package wombat.sciw.cartan
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+%^import wombat.sciw.ga
+%^import wombat.sciw.ga_ext
+%^import wombat.sciw.ad
+%^import wombat.sciw.ode
+%^import wombat.sciw.manifold
+
+# =========================================================================
+# 1. Exact 1st & 2nd Metric Derivatives (DualVal & Levi-Civita Field — ZERO FD Error!)
+# =========================================================================
+
+# Exact ∂_sigma g_{mu, nu}(x) as n x n Float64Array
+`metricDeriv1At = { ManifoldVal`man * List(Any)`xs * Nat`sigma ~>> Any :
+  `n = man.dim;
+  `args = local List(Any) [];
+  `k = local Nat 0;
+  `kL = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       `xk = cfToFloat(xs.at(k.get));
+       `dv = ({ : k.get = sigma; dual(xk, 1.0) } ~ { : dual(xk, 0.0) })(unit);
+       args := listAppend(args.get, dv);
+       k +:= 1; kL()
+     })(unit)
+  };
+  kL();
+  `rows = man.metricFn(args.get);
+  `out = local(Any, f64New(n × n, 0.0));
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `row = rows.at(i.get);
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            `el = row.at(j.get);
+            `d = ({ : isDualVal(el) = Bool.true; el.der } ~ { : 0.0 })(unit);
+            out := f64Set(out.get, i.get × n + j.get, d);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  out.get
+};
+
+# Exact ∂_alpha ∂_beta g_{mu, nu}(x) via Levi-Civita field (ord=3, ZERO collision & ZERO FD error!):
+#   - alpha == beta: 2 * [ε²] g(x + ε e_alpha)
+#   - alpha != beta: (1/2) * ([ε²] g(x + ε(e_alpha + e_beta)) - [ε²] g(x + ε(e_alpha - e_beta)))
+`metricDeriv2Dir = { ManifoldVal`man * List(Any)`xs * Nat`alpha * Nat`beta * Float64`sgnBeta ~>> Any :
+  `n = man.dim;
+  `ord = 3;
+  `args = local List(Any) [];
+  `k = local Nat 0;
+  `kL = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       `xk = lcTerm(0, 1, cfToFloat(xs.at(k.get)), ord);
+       `v = ({ : k.get = alpha; lcAddSub(xk, lcTerm(1, 1, 1.0, ord), Bool.false) } ~
+             { : k.get = beta; lcAddSub(xk, lcTerm(1, 1, sgnBeta, ord), Bool.false) } ~
+             { : xk })(unit);
+       args := listAppend(args.get, v);
+       k +:= 1; kL()
+     })(unit)
+  };
+  kL();
+  `rows = man.metricFn(args.get);
+  `out = local(Any, f64New(n × n, 0.0));
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `row = rows.at(i.get);
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            `el = row.at(j.get);
+            `c2 = ({ : isLCVal(el) = Bool.true; lcCoeff(el, 2, 1) } ~ { : 0.0 })(unit);
+            out := f64Set(out.get, i.get × n + j.get, c2);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  out.get
+};
+
+`metricDeriv2At = { ManifoldVal`man * List(Any)`xs * Nat`alpha * Nat`beta ~>> Any :
+  ({ : alpha = beta;
+     f64Scale(metricDeriv2Dir(man, xs, alpha, beta, 0.0), 2.0)
+   } ~
+   { :
+     `cPlus  = metricDeriv2Dir(man, xs, alpha, beta, 1.0);
+     `cMinus = metricDeriv2Dir(man, xs, alpha, beta, 0.0 - 1.0);
+     f64Scale(f64Sub(cPlus, cMinus), 0.5)
+   })(unit)
+};
+
+# =========================================================================
+# 2. Levi-Civita Connection (Christoffel Symbols) & Exact Curvature Tensors
+# =========================================================================
+
+# Rank-3 TensorVal Γ^rho_{mu, nu} of shape [n, n, n]
+`christoffelAt = { ManifoldVal`man * List(Any)`xs ~>> TensorVal :
+  `n = man.dim;
+  `gInv = asF64Arr(invMetricAt(man, xs).data);
+  `dg = local List(Any) [];
+  `s = local Nat 0;
+  `sL = { : ({ : s.get >= n; unit } ~ { : dg := listAppend(dg.get, metricDeriv1At(man, xs, s.get)); s +:= 1; sL() })(unit) };
+  sL();
+  `dgL = dg.get;
+  `gam = local(Any, f64New(n × n × n, 0.0));
+  `rho = local Nat 0;
+  `rL = { :
+    ({ : rho.get >= n; unit } ~
+     { :
+       `mu = local Nat 0;
+       `mL = { :
+         ({ : mu.get >= n; unit } ~
+          { :
+            `nu = local Nat 0;
+            `nL = { :
+              ({ : nu.get >= n; unit } ~
+               { :
+                 `acc = local(Float64, 0.0);
+                 `sig = local Nat 0;
+                 `sgL = { :
+                   ({ : sig.get >= n; unit } ~
+                    { :
+                      `gi = f64Get(gInv, rho.get × n + sig.get);
+                      ({ : mathAbs(gi) > 0.000000000000001;
+                         `t1 = f64Get(dgL.at(mu.get), nu.get × n + sig.get);
+                         `t2 = f64Get(dgL.at(nu.get), mu.get × n + sig.get);
+                         `t3 = f64Get(dgL.at(sig.get), mu.get × n + nu.get);
+                         acc := acc.get + 0.5 × gi × (t1 + t2 - t3)
+                       } ~ { : unit })(unit);
+                      sig +:= 1; sgL()
+                    })(unit)
+                 };
+                 sgL();
+                 gam := f64Set(gam.get, (rho.get × n + mu.get) × n + nu.get, acc.get);
+                 nu +:= 1; nL()
+               })(unit)
+            };
+            nL();
+            mu +:= 1; mL()
+          })(unit)
+       };
+       mL();
+       rho +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  @<TensorVal : shape = [n, n, n]; variance = ["up", "down", "down"]; data = gam.get;>
+};
+
+# Exact ∂_alpha Γ^rho_{mu, nu} using exact ∂_alpha(g^{-1}) = -g^{-1} (∂_alpha g) g^{-1}
+# and exact Levi-Civita 2nd derivatives ∂_alpha ∂_beta g! (ZERO finite-difference error!)
+`christoffelDerivAllAt = { ManifoldVal`man * List(Any)`xs ~>> (Any * List(Any)) :
+  `n = man.dim;
+  `gInv = asF64Arr(invMetricAt(man, xs).data);
+  `dg = local List(Any) [];
+  `s = local Nat 0;
+  `sL = { : ({ : s.get >= n; unit } ~ { : dg := listAppend(dg.get, metricDeriv1At(man, xs, s.get)); s +:= 1; sL() })(unit) };
+  sL();
+  `dgL = dg.get;
+
+  # Precompute ∂_alpha (g^{-1}) = -g^{-1} * (∂_alpha g) * g^{-1}
+  `dgInv = local List(Any) [];
+  `a0 = local Nat 0;
+  `a0L = { :
+    ({ : a0.get >= n; unit } ~
+     { :
+       `t1 = f64Gemm((gInv, dgL.at(a0.get), n, n, n));
+       `t2 = f64Gemm((t1, gInv, n, n, n));
+       dgInv := listAppend(dgInv.get, f64Scale(t2, 0.0 - 1.0));
+       a0 +:= 1; a0L()
+     })(unit)
+  };
+  a0L();
+  `dgInvL = dgInv.get;
+
+  # Precompute exact symmetric table d2g[alpha][beta] = ∂_alpha ∂_beta g
+  `d2g = local List(List(Any)) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `row = local List(Any) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            `m = ({ : j.get < i.get; d2g.get.at(j.get).at(i.get) } ~
+                  { : metricDeriv2At(man, xs, i.get, j.get) })(unit);
+            row := listAppend(row.get, m);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       d2g := listAppend(d2g.get, row.get);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  `d2gT = d2g.get;
+
+  # Compute Γ and ∂_alpha Γ for all alpha = 0..n-1
+  `gam = asF64Arr(christoffelAt(man, xs).data);
+  `dGamList = local List(Any) [];
+  `al = local Nat 0;
+  `alL = { :
+    ({ : al.get >= n; unit } ~
+     { :
+       `dgi = dgInvL.at(al.get);
+       `d2Row = d2gT.at(al.get);
+       `dG = local(Any, f64New(n × n × n, 0.0));
+       `rho = local Nat 0;
+       `rL = { :
+         ({ : rho.get >= n; unit } ~
+          { :
+            `mu = local Nat 0;
+            `mL = { :
+              ({ : mu.get >= n; unit } ~
+               { :
+                 `nu = local Nat 0;
+                 `nL = { :
+                   ({ : nu.get >= n; unit } ~
+                    { :
+                      `acc = local(Float64, 0.0);
+                      `sig = local Nat 0;
+                      `sgL = { :
+                        ({ : sig.get >= n; unit } ~
+                         { :
+                           `gi  = f64Get(gInv, rho.get × n + sig.get);
+                           `dgiV = f64Get(dgi, rho.get × n + sig.get);
+                           `b1 = f64Get(dgL.at(mu.get), nu.get × n + sig.get)
+                               + f64Get(dgL.at(nu.get), mu.get × n + sig.get)
+                               - f64Get(dgL.at(sig.get), mu.get × n + nu.get);
+                           `db1 = f64Get(d2Row.at(mu.get), nu.get × n + sig.get)
+                                + f64Get(d2Row.at(nu.get), mu.get × n + sig.get)
+                                - f64Get(d2Row.at(sig.get), mu.get × n + nu.get);
+                           acc := acc.get + 0.5 × (dgiV × b1 + gi × db1);
+                           sig +:= 1; sgL()
+                         })(unit)
+                      };
+                      sgL();
+                      dG := f64Set(dG.get, (rho.get × n + mu.get) × n + nu.get, acc.get);
+                      nu +:= 1; nL()
+                    })(unit)
+                 };
+                 nL();
+                 mu +:= 1; mL()
+               })(unit)
+            };
+            mL();
+            rho +:= 1; rL()
+          })(unit)
+       };
+       rL();
+       dGamList := listAppend(dGamList.get, dG.get);
+       al +:= 1; alL()
+     })(unit)
+  };
+  alL();
+  (gam, dGamList.get)
+};
+
+# Rank-4 Riemann Curvature Tensor R^rho_{sigma mu nu} of shape [n, n, n, n]
+`riemannAt = { ManifoldVal`man * List(Any)`xs ~>> TensorVal :
+  `n = man.dim;
+  (`gam, `dGam) = christoffelDerivAllAt(man, xs);
+  `n2 = n × n; `n3 = n2 × n;
+  `out = local(Any, f64New(n3 × n, 0.0));
+  `rho = local Nat 0;
+  `rL = { :
+    ({ : rho.get >= n; unit } ~
+     { :
+       `sig = local Nat 0;
+       `sL = { :
+         ({ : sig.get >= n; unit } ~
+          { :
+            `mu = local Nat 0;
+            `mL = { :
+              ({ : mu.get >= n; unit } ~
+               { :
+                 `nu = local Nat 0;
+                 `nL = { :
+                   ({ : nu.get >= n; unit } ~
+                    { :
+                      `dMu = f64Get(dGam.at(mu.get), (rho.get × n + nu.get) × n + sig.get);
+                      `dNu = f64Get(dGam.at(nu.get), (rho.get × n + mu.get) × n + sig.get);
+                      `acc = local(Float64, dMu - dNu);
+                      `lam = local Nat 0;
+                      `lL = { :
+                        ({ : lam.get >= n; unit } ~
+                         { :
+                           `g1 = f64Get(gam, (rho.get × n + mu.get) × n + lam.get);
+                           `g2 = f64Get(gam, (lam.get × n + nu.get) × n + sig.get);
+                           `g3 = f64Get(gam, (rho.get × n + nu.get) × n + lam.get);
+                           `g4 = f64Get(gam, (lam.get × n + mu.get) × n + sig.get);
+                           acc := acc.get + (g1 × g2 - g3 × g4);
+                           lam +:= 1; lL()
+                         })(unit)
+                      };
+                      lL();
+                      out := f64Set(out.get, rho.get × n3 + sig.get × n2 + mu.get × n + nu.get, acc.get);
+                      nu +:= 1; nL()
+                    })(unit)
+                 };
+                 nL();
+                 mu +:= 1; mL()
+               })(unit)
+            };
+            mL();
+            sig +:= 1; sL()
+          })(unit)
+       };
+       sL();
+       rho +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  @<TensorVal : shape = [n, n, n, n]; variance = ["up", "down", "down", "down"]; data = out.get;>
+};
+
+# Rank-2 Ricci Tensor R_{sigma nu} = R^rho_{sigma rho nu}
+`ricciFromRiemann = { TensorVal`riem ~>> TensorVal :
+  `n = riem.shape.at(0);
+  `n2 = n × n; `n3 = n2 × n;
+  `rd = asF64Arr(riem.data);
+  `out = local(Any, f64New(n2, 0.0));
+  `sig = local Nat 0;
+  `sL = { :
+    ({ : sig.get >= n; unit } ~
+     { :
+       `nu = local Nat 0;
+       `nL = { :
+         ({ : nu.get >= n; unit } ~
+          { :
+            `acc = local(Float64, 0.0);
+            `rho = local Nat 0;
+            `rL = { :
+              ({ : rho.get >= n; unit } ~
+               { :
+                 acc := acc.get + f64Get(rd, rho.get × n3 + sig.get × n2 + rho.get × n + nu.get);
+                 rho +:= 1; rL()
+               })(unit)
+            };
+            rL();
+            out := f64Set(out.get, sig.get × n + nu.get, acc.get);
+            nu +:= 1; nL()
+          })(unit)
+       };
+       nL();
+       sig +:= 1; sL()
+     })(unit)
+  };
+  sL();
+  @<TensorVal : shape = [n, n]; variance = ["down", "down"]; data = out.get;>
+};
+
+`ricciAt = { ManifoldVal`man * List(Any)`xs ~>> TensorVal :
+  ricciFromRiemann(riemannAt(man, xs))
+};
+
+`ricciScalarAt = { ManifoldVal`man * List(Any)`xs ~>> Float64 :
+  `n = man.dim;
+  `gInv = asF64Arr(invMetricAt(man, xs).data);
+  `ric = asF64Arr(ricciAt(man, xs).data);
+  f64Dot(gInv, ric)
+};
+
+# Einstein Tensor G_{mu nu} = R_{mu nu} - (1/2) R g_{mu nu}
+`einsteinAt = { ManifoldVal`man * List(Any)`xs ~>> TensorVal :
+  `g = metricAt(man, xs);
+  `gInv = asF64Arr(invMetricAt(man, xs).data);
+  `ric = ricciAt(man, xs);
+  `rScal = f64Dot(gInv, asF64Arr(ric.data));
+  tensorAddSub(ric, tensorScale(g, 0.5 × rScal), Bool.true)
+};
+
+# Kretschmann Scalar Invariant K = R^{a b c d} R_{a b c d} (coordinate-independent!)
+`kretschmannAt = { ManifoldVal`man * List(Any)`xs ~>> Float64 :
+  `n = man.dim; `n2 = n × n; `n3 = n2 × n;
+  `g = asF64Arr(metricAt(man, xs).data);
+  `gInv = asF64Arr(invMetricAt(man, xs).data);
+  `R = asF64Arr(riemannAt(man, xs).data);
+  # Lower first index: R_{a b c d} = g_{a rho} R^rho_{b c d}
+  `Rdown = local(Any, f64New(n3 × n, 0.0));
+  `a = local Nat 0;
+  `aL = { :
+    ({ : a.get >= n; unit } ~
+     { :
+       `b = local Nat 0;
+       `bL = { :
+         ({ : b.get >= n; unit } ~
+          { :
+            `c = local Nat 0;
+            `cL = { :
+              ({ : c.get >= n; unit } ~
+               { :
+                 `d = local Nat 0;
+                 `dL = { :
+                   ({ : d.get >= n; unit } ~
+                    { :
+                      `acc = local(Float64, 0.0);
+                      `r = local Nat 0;
+                      `rL = { :
+                        ({ : r.get >= n; unit } ~
+                         { :
+                           acc := acc.get + f64Get(g, a.get × n + r.get) × f64Get(R, r.get × n3 + b.get × n2 + c.get × n + d.get);
+                           r +:= 1; rL()
+                         })(unit)
+                      };
+                      rL();
+                      Rdown := f64Set(Rdown.get, a.get × n3 + b.get × n2 + c.get × n + d.get, acc.get);
+                      d +:= 1; dL()
+                    })(unit)
+                 };
+                 dL();
+                 c +:= 1; cL()
+               })(unit)
+            };
+            cL();
+            b +:= 1; bL()
+          })(unit)
+       };
+       bL();
+       a +:= 1; aL()
+     })(unit)
+  };
+  aL();
+  `Rd = Rdown.get;
+  # Raise last 3 indices on R^a_{b c d} -> R^{a b c d} and contract with R_{a b c d}
+  # Note: K = sum g^{aa'} g^{bb'} g^{cc'} g^{dd'} R_{abcd} R_{a'b'c'd'}
+  # Optimized for diagonal or general metrics by skipping zero g^{ij} entries!
+  `kAcc = local(Float64, 0.0);
+  `i0 = local Nat 0;
+  `i0L = { :
+    ({ : i0.get >= n; unit } ~
+     { :
+       `j0 = local Nat 0;
+       `j0L = { :
+         ({ : j0.get >= n; unit } ~
+          { :
+            `g0 = f64Get(gInv, i0.get × n + j0.get);
+            ({ : mathAbs(g0) > 0.000000000000001;
+               `i1 = local Nat 0;
+               `i1L = { :
+                 ({ : i1.get >= n; unit } ~
+                  { :
+                    `j1 = local Nat 0;
+                    `j1L = { :
+                      ({ : j1.get >= n; unit } ~
+                       { :
+                         `g1 = f64Get(gInv, i1.get × n + j1.get);
+                         ({ : mathAbs(g1) > 0.000000000000001;
+                            `g01 = g0 × g1;
+                            `i2 = local Nat 0;
+                            `i2L = { :
+                              ({ : i2.get >= n; unit } ~
+                               { :
+                                 `j2 = local Nat 0;
+                                 `j2L = { :
+                                   ({ : j2.get >= n; unit } ~
+                                    { :
+                                      `g2 = f64Get(gInv, i2.get × n + j2.get);
+                                      ({ : mathAbs(g2) > 0.000000000000001;
+                                         `g012 = g01 × g2;
+                                         `i3 = local Nat 0;
+                                         `i3L = { :
+                                           ({ : i3.get >= n; unit } ~
+                                            { :
+                                              `j3 = local Nat 0;
+                                              `j3L = { :
+                                                ({ : j3.get >= n; unit } ~
+                                                 { :
+                                                   `g3 = f64Get(gInv, i3.get × n + j3.get);
+                                                   ({ : mathAbs(g3) > 0.000000000000001;
+                                                      `ra = f64Get(Rd, i0.get × n3 + i1.get × n2 + i2.get × n + i3.get);
+                                                      `rb = f64Get(Rd, j0.get × n3 + j1.get × n2 + j2.get × n + j3.get);
+                                                      kAcc := kAcc.get + g012 × g3 × ra × rb
+                                                    } ~ { : unit })(unit);
+                                                   j3 +:= 1; j3L()
+                                                 })(unit)
+                                              };
+                                              j3L();
+                                              i3 +:= 1; i3L()
+                                            })(unit)
+                                         };
+                                         i3L()
+                                       } ~ { : unit })(unit);
+                                      j2 +:= 1; j2L()
+                                    })(unit)
+                                 };
+                                 j2L();
+                                 i2 +:= 1; i2L()
+                               })(unit)
+                            };
+                            i2L()
+                          } ~ { : unit })(unit);
+                         j1 +:= 1; j1L()
+                       })(unit)
+                    };
+                    j1L();
+                    i1 +:= 1; i1L()
+                  })(unit)
+               };
+               i1L()
+             } ~ { : unit })(unit);
+            j0 +:= 1; j0L()
+          })(unit)
+       };
+       j0L();
+       i0 +:= 1; i0L()
+     })(unit)
+  };
+  i0L();
+  kAcc.get
+};
+
+# =========================================================================
+# 3. Cartan Principal FrameBundle, Orthonormal Moving Frames, Bivector Spin
+#    Connection ω_μ ∈ spin(p, q), First & Second Maurer-Cartan Structure Equations!
+# =========================================================================
+
+`FrameBundleVal = < :
+  `manifold : ManifoldVal;
+  `fiberAlg : Any;         # flat Cl(p, q, 0) algebra (e.g. VGA2, STA)
+  `coframeFn : Any;        # coords (polymorphic!) -> n x n matrix e^a_mu (rows=frame a, cols=coord mu)
+>;
+
+`makeFrameBundle = { ManifoldVal`man * Any`fiberAlg * Any`coframeFn =>> FrameBundleVal :
+  @<FrameBundleVal : manifold = man; fiberAlg = fiberAlg; coframeFn = coframeFn;>
+};
+
+# Built-in orthonormal tetrad (vielbein) FrameBundle for Schwarzschild spacetime over STA = Cl(1,3)!
+`schwarzschildFrameBundle = { Any`massVal ~>> FrameBundleVal :
+  `M = cfToFloat(massVal);
+  `twoM = 2.0 × M;
+  `man = schwarzschildManifold(M);
+  `eFn = { List(Any)`xs ~>> List(List(Any)) :
+    `r = xs.at(1);
+    `th = xs.at(2);
+    `f = polySub(1.0, polyDiv(twoM, r));
+    `sf = polySqrt(f);
+    `invSf = polyDiv(1.0, sf);
+    `sth = polySin(th);
+    [
+      [sf,    0.0,   0.0, 0.0],
+      [0.0, invSf,   0.0, 0.0],
+      [0.0,   0.0,     r, 0.0],
+      [0.0,   0.0,   0.0, polyMul(r, sth)]
+    ]
+  };
+  makeFrameBundle(man, SC_STA, eFn)
+};
+
+# Evaluate coframe matrix e^a_mu at Float64 coords -> TensorVal
+`coframeAt = { FrameBundleVal`fb * List(Any)`xs ~>> TensorVal :
+  `n = fb.manifold.dim;
+  `fs = local List(Float64) [];
+  for `x in xs do fs := listAppend(fs.get, cfToFloat(x)) od;
+  `rows = fb.coframeFn(fs.get);
+  `flat = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `row = rows.at(i.get);
+       `j = local Nat 0;
+       `jL = { : ({ : j.get >= n; unit } ~ { : flat := listAppend(flat.get, cfToFloat(row.at(j.get))); j +:= 1; jL() })(unit) };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<TensorVal : shape = [n, n]; variance = ["up", "down"]; data = f64FromList(flat.get);>
+};
+
+# Exact ∂_sigma e^a_mu via DualVal AD!
+`coframeDeriv1At = { FrameBundleVal`fb * List(Any)`xs * Nat`sigma ~>> Any :
+  `n = fb.manifold.dim;
+  `args = local List(Any) [];
+  `k = local Nat 0;
+  `kL = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       `xk = cfToFloat(xs.at(k.get));
+       `dv = ({ : k.get = sigma; dual(xk, 1.0) } ~ { : dual(xk, 0.0) })(unit);
+       args := listAppend(args.get, dv);
+       k +:= 1; kL()
+     })(unit)
+  };
+  kL();
+  `rows = fb.coframeFn(args.get);
+  `out = local(Any, f64New(n × n, 0.0));
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `row = rows.at(i.get);
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            `el = row.at(j.get);
+            `d = ({ : isDualVal(el) = Bool.true; el.der } ~ { : 0.0 })(unit);
+            out := f64Set(out.get, i.get × n + j.get, d);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  out.get
+};
+
+# Compute torsion-free spin connection 1-form components ω_mu^a_b = e^a_rho (∂_mu E_b^rho + Γ^rho_{mu nu} E_b^nu)
+# AND return them BOTH as matrices ω_mu^a_b AND as Clifford bivectors ω_mu ∈ spin(p, q) ⊂ Cl(p, q)!
+`cartanSpinConnection = { FrameBundleVal`fb * List(Any)`xs ~>> Any :
+  `man = fb.manifold;
+  `n = man.dim;
+  `eArr = asF64Arr(coframeAt(fb, xs).data);       # e^a_mu
+  `EArr = f64Inv(eArr, n);                        # inverse frame E^mu_b (rows=coord mu, cols=frame b)
+  `gam = asF64Arr(christoffelAt(man, xs).data);
+  `sig = fb.fiberAlg.sig;
+
+  `omegaMats = local List(Any) [];                # list of n matrices (n x n): omega_mu^a_b
+  `omegaBivs = local List(FloatMV) [];            # list of n Clifford bivectors ω_mu ∈ spin(p, q)
+
+  `mu = local Nat 0;
+  `mL = { :
+    ({ : mu.get >= n; unit } ~
+     { :
+       # ∂_mu E = -E * (∂_mu e) * E
+       `deMu = coframeDeriv1At(fb, xs, mu.get);
+       `dEMu = f64Scale(f64Gemm((f64Gemm((EArr, deMu, n, n, n)), EArr, n, n, n)), 0.0 - 1.0);
+       `omMat = local(Any, f64New(n × n, 0.0));
+       `a = local Nat 0;
+       `aL = { :
+         ({ : a.get >= n; unit } ~
+          { :
+            `b = local Nat 0;
+            `bL = { :
+              ({ : b.get >= n; unit } ~
+               { :
+                 `acc = local(Float64, 0.0);
+                 `rho = local Nat 0;
+                 `rL = { :
+                   ({ : rho.get >= n; unit } ~
+                    { :
+                      `eaRho = f64Get(eArr, a.get × n + rho.get);
+                      ({ : mathAbs(eaRho) > 0.000000000000001;
+                         `term = local(Float64, f64Get(dEMu, rho.get × n + b.get));
+                         `nu = local Nat 0;
+                         `nL = { :
+                           ({ : nu.get >= n; unit } ~
+                            { :
+                              `gVal = f64Get(gam, (rho.get × n + mu.get) × n + nu.get);
+                              term := term.get + gVal × f64Get(EArr, nu.get × n + b.get);
+                              nu +:= 1; nL()
+                            })(unit)
+                         };
+                         nL();
+                         acc := acc.get + eaRho × term.get
+                       } ~ { : unit })(unit);
+                      rho +:= 1; rL()
+                    })(unit)
+                 };
+                 rL();
+                 omMat := f64Set(omMat.get, a.get × n + b.get, acc.get);
+                 b +:= 1; bL()
+               })(unit)
+            };
+            bL();
+            a +:= 1; aL()
+          })(unit)
+       };
+       aL();
+       `omArr = omMat.get;
+       omegaMats := listAppend(omegaMats.get, omArr);
+
+       # Convert ω_mu^a_b to antisymmetric ω_{mu, a b} = η_{ac} ω_mu^c_b and lift to Clifford bivector:
+       #   Ω_mu = (1/2) * sum_{a < b} ω_{mu, a b} * (e^a ∧ e^b)
+       `biv = local(FloatMV, mkFloatMV(sig, []));
+       `aa = local Nat 0;
+       `aaL = { :
+         ({ : aa.get >= n; unit } ~
+          { :
+            `bb = local(Nat, aa.get + 1);
+            `bbL = { :
+              ({ : bb.get >= n; unit } ~
+               { :
+                 `etaA = intToFloat(sigMetricBit(sig, aa.get));
+                 `etaB = intToFloat(sigMetricBit(sig, bb.get));
+                 # ω_mu^{a b} = ω_mu^a_c η^{cb} = ω_mu^a_b * η^{bb}
+                 `omUp = f64Get(omArr, aa.get × n + bb.get) × etaB;
+                 ({ : mathAbs(omUp) > GA_EPS;
+                    `ea = gaBasisMV(sig, bitShl(1, aa.get));
+                    `eb = gaBasisMV(sig, bitShl(1, bb.get));
+                    # Bivector generator with η_a, η_b metric signs: (1/2) ω_mu^{ab} γ_a ∧ γ_b
+                    biv := gaAddSub2(biv.get, gaScale(gaWedge2(ea, eb), 0.5 × omUp × etaA × etaB), Bool.false)
+                  } ~ { : unit })(unit);
+                 bb +:= 1; bbL()
+               })(unit)
+            };
+            bbL();
+            aa +:= 1; aaL()
+          })(unit)
+       };
+       aaL();
+       omegaBivs := listAppend(omegaBivs.get, biv.get);
+       mu +:= 1; mL()
+     })(unit)
+  };
+  mL();
+  @< :
+    `matrices = omegaMats.get;
+    `bivectors = omegaBivs.get;
+    `coframe = eArr;
+    `invFrame = EArr;
+  >
+};
+
+# Cartan's First Structure Equation (Torsion 2-form):
+#   Θ^a_{mu nu} = ∂_mu e^a_nu - ∂_nu e^a_mu + ω_mu^a_b e^b_nu - ω_nu^a_b e^b_mu
+# Returns max absolute torsion component (should be ~0 for Levi-Civita spin connection!)
+`cartanTorsionNorm = { FrameBundleVal`fb * List(Any)`xs ~>> Float64 :
+  `n = fb.manifold.dim;
+  `sc = cartanSpinConnection(fb, xs);
+  `eArr = sc.coframe;
+  `omMats = sc.matrices;
+  `deList = local List(Any) [];
+  `k = local Nat 0;
+  `kL = { : ({ : k.get >= n; unit } ~ { : deList := listAppend(deList.get, coframeDeriv1At(fb, xs, k.get)); k +:= 1; kL() })(unit) };
+  kL();
+  `deL = deList.get;
+  `maxT = local(Float64, 0.0);
+  `a = local Nat 0;
+  `aL = { :
+    ({ : a.get >= n; unit } ~
+     { :
+       `mu = local Nat 0;
+       `mL = { :
+         ({ : mu.get >= n; unit } ~
+          { :
+            `nu = local(Nat, mu.get + 1);
+            `nL = { :
+              ({ : nu.get >= n; unit } ~
+               { :
+                 `t = local(Float64, f64Get(deL.at(mu.get), a.get × n + nu.get) - f64Get(deL.at(nu.get), a.get × n + mu.get));
+                 `b = local Nat 0;
+                 `bL = { :
+                   ({ : b.get >= n; unit } ~
+                    { :
+                      `omM = f64Get(omMats.at(mu.get), a.get × n + b.get);
+                      `omN = f64Get(omMats.at(nu.get), a.get × n + b.get);
+                      t := t.get + omM × f64Get(eArr, b.get × n + nu.get) - omN × f64Get(eArr, b.get × n + mu.get);
+                      b +:= 1; bL()
+                    })(unit)
+                 };
+                 bL();
+                 `at = mathAbs(t.get);
+                 ({ : at > maxT.get; maxT := at } ~ { : unit })(unit);
+                 nu +:= 1; nL()
+               })(unit)
+            };
+            nL();
+            mu +:= 1; mL()
+          })(unit)
+       };
+       mL();
+       a +:= 1; aL()
+     })(unit)
+  };
+  aL();
+  maxT.get
+};
+
+# Cartan's Second Structure Equation (Curvature 2-form in orthonormal frame):
+#   Ω^a_{b, mu nu} = e^a_rho * R^rho_{sigma mu nu} * E^sigma_b
+# Verified directly against Lie-algebraic commutator & yields exact Kretschmann invariant!
+`cartanCurvatureFrames = { FrameBundleVal`fb * List(Any)`xs ~>> Any :
+  `man = fb.manifold;
+  `n = man.dim; `n2 = n × n; `n3 = n2 × n;
+  `eArr = asF64Arr(coframeAt(fb, xs).data);
+  `EArr = f64Inv(eArr, n);
+  `R = asF64Arr(riemannAt(man, xs).data);
+  # Compute orthonormal-frame Riemann R^a_{b c d} = e^a_rho E^sigma_b E^mu_c E^nu_d R^rho_{sigma mu nu}
+  `Rframe = local(Any, f64New(n3 × n, 0.0));
+  `a = local Nat 0;
+  `aL = { :
+    ({ : a.get >= n; unit } ~
+     { :
+       `b = local Nat 0;
+       `bL = { :
+         ({ : b.get >= n; unit } ~
+          { :
+            `c = local Nat 0;
+            `cL = { :
+              ({ : c.get >= n; unit } ~
+               { :
+                 `d = local Nat 0;
+                 `dL = { :
+                   ({ : d.get >= n; unit } ~
+                    { :
+                      `acc = local(Float64, 0.0);
+                      `r = local Nat 0;
+                      `rL = { :
+                        ({ : r.get >= n; unit } ~
+                         { :
+                           `ear = f64Get(eArr, a.get × n + r.get);
+                           ({ : mathAbs(ear) > 0.000000000000001;
+                              `s = local Nat 0;
+                              `sL = { :
+                                ({ : s.get >= n; unit } ~
+                                 { :
+                                   `esb = f64Get(EArr, s.get × n + b.get);
+                                   ({ : mathAbs(esb) > 0.000000000000001;
+                                      `m = local Nat 0;
+                                      `mL = { :
+                                        ({ : m.get >= n; unit } ~
+                                         { :
+                                           `emc = f64Get(EArr, m.get × n + c.get);
+                                           ({ : mathAbs(emc) > 0.000000000000001;
+                                              `nv = local Nat 0;
+                                              `nvL = { :
+                                                ({ : nv.get >= n; unit } ~
+                                                 { :
+                                                   `end = f64Get(EArr, nv.get × n + d.get);
+                                                   ({ : mathAbs(end) > 0.000000000000001;
+                                                      acc := acc.get + ear × esb × emc × end × f64Get(R, r.get × n3 + s.get × n2 + m.get × n + nv.get)
+                                                    } ~ { : unit })(unit);
+                                                   nv +:= 1; nvL()
+                                                 })(unit)
+                                              };
+                                              nvL()
+                                            } ~ { : unit })(unit);
+                                           m +:= 1; mL()
+                                         })(unit)
+                                      };
+                                      mL()
+                                    } ~ { : unit })(unit);
+                                   s +:= 1; sL()
+                                 })(unit)
+                              };
+                              sL()
+                            } ~ { : unit })(unit);
+                           r +:= 1; rL()
+                         })(unit)
+                      };
+                      rL();
+                      Rframe := f64Set(Rframe.get, a.get × n3 + b.get × n2 + c.get × n + d.get, acc.get);
+                      d +:= 1; dL()
+                    })(unit)
+                 };
+                 dL();
+                 c +:= 1; cL()
+               })(unit)
+            };
+            cL();
+            b +:= 1; bL()
+          })(unit)
+       };
+       bL();
+       a +:= 1; aL()
+     })(unit)
+  };
+  aL();
+  @<TensorVal : shape = [n, n, n, n]; variance = ["up", "down", "down", "down"]; data = Rframe.get;>
+};
+
+# =========================================================================
+# 4. Geodesic Equation Integrator & Parallel Transport (Gauss-Bonnet Holonomy!)
+# =========================================================================
+
+# Integrate geodesic equation: x''^rho = - Γ^rho_{mu nu}(x) x'^mu x'^nu
+# State vector is [x_0..x_{n-1}, v_0..v_{n-1}] of length 2n; returns trajectory list of (tau, stateVec)
+`geodesicSolve = { ManifoldVal`man * List(Any)`x0 * List(Any)`v0 * Any`tau0 * Any`tauEnd * Any`rtol * Any`atol ~>> List(Any) :
+  `n = man.dim;
+  `initList = local List(Float64) [];
+  for `x in x0 do initList := listAppend(initList.get, cfToFloat(x)) od;
+  for `v in v0 do initList := listAppend(initList.get, cfToFloat(v)) od;
+  `y0 = @<TensorVal : shape = [2 × n]; variance = ["up"]; data = f64FromList(initList.get);>;
+  `rhs = { Float64`tau * TensorVal`y ~>> TensorVal :
+    `yd = asF64Arr(y.data);
+    `xs = f64ToList(f64Slice(yd, 0, n));
+    `vs = f64Slice(yd, n, 2 × n);
+    `gam = asF64Arr(christoffelAt(man, xs).data);
+    `dy = local(Any, f64New(2 × n, 0.0));
+    `rho = local Nat 0;
+    `rL = { :
+      ({ : rho.get >= n; unit } ~
+       { :
+         dy := f64Set(dy.get, rho.get, f64Get(vs, rho.get));
+         `acc = local(Float64, 0.0);
+         `mu = local Nat 0;
+         `mL = { :
+           ({ : mu.get >= n; unit } ~
+            { :
+              `vm = f64Get(vs, mu.get);
+              ({ : mathAbs(vm) > 0.000000000000001;
+                 `nu = local Nat 0;
+                 `nL = { :
+                   ({ : nu.get >= n; unit } ~
+                    { :
+                      `vn = f64Get(vs, nu.get);
+                      ({ : mathAbs(vn) > 0.000000000000001;
+                         acc := acc.get - f64Get(gam, (rho.get × n + mu.get) × n + nu.get) × vm × vn
+                       } ~ { : unit })(unit);
+                      nu +:= 1; nL()
+                    })(unit)
+                 };
+                 nL()
+               } ~ { : unit })(unit);
+              mu +:= 1; mL()
+            })(unit)
+         };
+         mL();
+         dy := f64Set(dy.get, n + rho.get, acc.get);
+         rho +:= 1; rL()
+       })(unit)
+    };
+    rL();
+    @<TensorVal : shape = [2 × n]; variance = ["up"]; data = dy.get;>
+  };
+  rk45Solve(rhs, y0, tau0, tauEnd, rtol, atol)
+};
+
+# Parallel transport tangent vector w0 along a smooth parametric curve gamma(t) (with velocity gammaDot(t))
+# using RK4: dW^rho/dt = - Γ^rho_{mu nu}(gamma(t)) * gammaDot^mu(t) * W^nu
+`parallelTransport = { ManifoldVal`man * Any`gammaFn * Any`gammaDotFn * TensorVal`w0 * Any`t0 * Any`tEnd * Nat`nSteps ~>> TensorVal :
+  `n = man.dim;
+  `rhs = { Float64`t * TensorVal`w ~>> TensorVal :
+    `xs = gammaFn(t);
+    `vs = gammaDotFn(t);
+    `wd = asF64Arr(w.data);
+    `gam = asF64Arr(christoffelAt(man, xs).data);
+    `dw = local(Any, f64New(n, 0.0));
+    `rho = local Nat 0;
+    `rL = { :
+      ({ : rho.get >= n; unit } ~
+       { :
+         `acc = local(Float64, 0.0);
+         `mu = local Nat 0;
+         `mL = { :
+           ({ : mu.get >= n; unit } ~
+            { :
+              `vm = cfToFloat(vs.at(mu.get));
+              `nu = local Nat 0;
+              `nL = { :
+                ({ : nu.get >= n; unit } ~
+                 { :
+                   acc := acc.get - f64Get(gam, (rho.get × n + mu.get) × n + nu.get) × vm × f64Get(wd, nu.get);
+                   nu +:= 1; nL()
+                 })(unit)
+              };
+              nL();
+              mu +:= 1; mL()
+            })(unit)
+         };
+         mL();
+         dw := f64Set(dw.get, rho.get, acc.get);
+         rho +:= 1; rL()
+       })(unit)
+    };
+    rL();
+    @<TensorVal : shape = [n]; variance = ["up"]; data = dw.get;>
+  };
+  `traj = rk4Solve(rhs, w0, t0, tEnd, nSteps);
+  (`tLast, `wLast) = traj.at(traj.length - 1);
+  wLast
+};
+
+# Metric inner product g_x(u, v) on tangent space T_x M
+`tangentDot = { ManifoldVal`man * List(Any)`xs * TensorVal`u * TensorVal`v ~>> Float64 :
+  `g = metricAt(man, xs);
+  `gv = tensorMatMul(g, v);
+  tensorDot(u, gv)
+};
+
+%^export all

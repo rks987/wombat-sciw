@@ -43,16 +43,90 @@ else
 fi
 
 if out="$("$BIN" -I "$SCIW_WLIB" build-c "$CORE_WLIB" "$CORE_RT" examples/sciw_ga_tensor_units.w "$TMPD/sciw_demo" 2>&1)"; then
-  sciw_out="$("$TMPD/sciw_demo" 2>&1)"
-  assert_contains "sciw_ga_tensor_units.w native binary outputs 6" "$sciw_out" "6"
+  if sciw_out="$("$TMPD/sciw_demo" 2>&1)"; then
+    assert_contains "sciw_ga_tensor_units.w native binary outputs 6" "$sciw_out" "6"
+  else
+    fail "run sciw_ga_tensor_units.w" "$sciw_out"
+  fi
 else
   fail "build sciw_ga_tensor_units.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" check "$CORE_WLIB" examples/sciw_phase01_verify.w 2>&1)"; then
+  assert_contains "check examples/sciw_phase01_verify.w" "$out" "check OK"
+else
+  fail "check examples/sciw_phase01_verify.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" build-c "$CORE_WLIB" "$CORE_RT" examples/sciw_phase01_verify.w "$TMPD/sciw_phase01" 2>&1)"; then
+  if p01_out="$("$TMPD/sciw_phase01" 2>&1)"; then
+    assert_contains "sciw_phase01_verify.w passes all 15 Phase 0+1 suites" "$p01_out" "PHASE_0_1_ALL_15_SUITES_PASSED"
+  else
+    fail "run sciw_phase01_verify.w" "$p01_out"
+  fi
+else
+  fail "build sciw_phase01_verify.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" check "$CORE_WLIB" examples/sciw_phase2_verify.w 2>&1)"; then
+  assert_contains "check examples/sciw_phase2_verify.w" "$out" "check OK"
+else
+  fail "check examples/sciw_phase2_verify.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" build-c "$CORE_WLIB" "$CORE_RT" examples/sciw_phase2_verify.w "$TMPD/sciw_phase2" 2>&1)"; then
+  if p2_out="$("$TMPD/sciw_phase2" 2>&1)"; then
+    assert_contains "sciw_phase2_verify.w passes all 7 Phase 2 pillars" "$p2_out" "PHASE_2_ALL_7_PILLARS_PASSED"
+  else
+    fail "run sciw_phase2_verify.w" "$p2_out"
+  fi
+else
+  fail "build sciw_phase2_verify.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" check "$CORE_WLIB" examples/sciw_phase3_verify.w 2>&1)"; then
+  assert_contains "check examples/sciw_phase3_verify.w" "$out" "check OK"
+else
+  fail "check examples/sciw_phase3_verify.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" build-c "$CORE_WLIB" "$CORE_RT" examples/sciw_phase3_verify.w "$TMPD/sciw_phase3" 2>&1)"; then
+  if p3_out="$("$TMPD/sciw_phase3" 2>&1)"; then
+    assert_contains "sciw_phase3_verify.w passes all 6 Phase 3 pillars" "$p3_out" "PHASE_3_ALL_6_PILLARS_PASSED"
+  else
+    fail "run sciw_phase3_verify.w" "$p3_out"
+  fi
+else
+  fail "build sciw_phase3_verify.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" check "$CORE_WLIB" examples/sciw_phase4_verify.w 2>&1)"; then
+  assert_contains "check examples/sciw_phase4_verify.w" "$out" "check OK"
+else
+  fail "check examples/sciw_phase4_verify.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" build-c "$CORE_WLIB" "$CORE_RT" examples/sciw_phase4_verify.w "$TMPD/sciw_phase4" 2>&1)"; then
+  if p4_out="$("$TMPD/sciw_phase4" 2>&1)"; then
+    assert_contains "sciw_phase4_verify.w passes all 7 Phase 4 pillars" "$p4_out" "PHASE_4_ALL_7_PILLARS_PASSED"
+  else
+    fail "run sciw_phase4_verify.w" "$p4_out"
+  fi
+else
+  fail "build sciw_phase4_verify.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" verify-laws "$CORE_WLIB" tests/laws 2>&1)"; then
+  assert_contains "verify-laws tests/laws (0 holes + Mini-TLC)" "$out" "[laws] OK"
+else
+  fail "verify-laws tests/laws" "$out"
 fi
 
 if [ "${WOMBAT_TEST_QUICK:-0}" = "1" ]; then
   echo "=== 2. Literate Physics PDFs (skipped via WOMBAT_TEST_QUICK=1) ==="
 else
-  echo "=== 2. Live-Verified Literate Physics PDFs (running 6 papers in parallel) ==="
+  MAX_JOBS="${WOMBAT_JOBS:-3}"
+  echo "=== 2. Live-Verified Literate Physics PDFs (9 papers, max $MAX_JOBS concurrent) ==="
   PAPERS=(
     examples/clifford11_1_witt_demo.w
     examples/clifford11_1_geometry.w
@@ -60,9 +134,16 @@ else
     examples/lasenby_sta_octonions.w
     examples/baez_e7_three_generations.w
     examples/unified_sta_e7_clifford11_1.w
+    examples/cartan_schwarzschild_gr.w
+    examples/dec_maxwell_navier_stokes.w
+    examples/reed_dga_plots.w
   )
   PIDS=()
   for idx in "${!PAPERS[@]}"; do
+    # Bounded worker pool so concurrent gcc -O2 builds never OOM the host
+    while [ "$(jobs -rp | wc -l)" -ge "$MAX_JOBS" ]; do
+      sleep 0.5
+    done
     p="${PAPERS[$idx]}"
     base="$(basename "$p" .w)"
     if [ "${WOMBAT_WRITE_PDFS:-0}" = "1" ]; then

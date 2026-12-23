@@ -20,8 +20,15 @@
 
 `LieAlgebra = < :
   $base = `L : Type;
+  `zero : L;
+  `add : L * L =>> L;
+  `neg : L =>> L;
   `bracket : L * L =>> L;
-  `antisym% : ∀%{ L`x * L`y =>> Prop : bracket(x, y) =% bracket(x, y) };
+  `antisym% : ∀%{ L`x * L`y =>> Prop : bracket(x, y) =% neg(bracket(y, x)) };
+  `selfZero% : ∀%{ L`x =>> Prop : bracket(x, x) =% zero };
+  `jacobi% : ∀%{ L`x * L`y * L`z =>> Prop :
+    add(add(bracket(x, bracket(y, z)), bracket(y, bracket(z, x))), bracket(z, bracket(x, y))) =% zero
+  };
 >;
 
 `ClC = $builtin.ClC;

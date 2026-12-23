@@ -1,0 +1,211 @@
+# wlib/sciw/usq.wh -- 11-Dimensional Unified System of Quantities (USQ)
+#                     Companion Module (UnitSystems.jl Parity, Torsor-Backed!)
+#
+# Keeps lightweight 7D SI as the default in `wlib/sciw.wh`, while providing Michael
+# Reed's full multi-system USQ (SI 2019, Gaussian CGS, Heaviside-Lorentz, Natural,
+# Planck, Hartree Atomic, Imperial/FPS) with strict angular dimensions (rad/sr),
+# electromagnetic rationalization (λ) & Lorentz force factor (α_L), CODATA
+# fundamental constants, and bidirectional `usqConvert` trivializations!
+
+%^package wombat.sciw.usq
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+
+# Exact CODATA 2018/2022 Fundamental Physical Constants (in SI)
+`USQ_C       = 299792458.0;                                          # speed of light [m/s] (exact)
+`USQ_H       = 6.62607015 × mathPow(10.0, 0.0 - 34.0);              # Planck constant [J*s] (exact)
+`USQ_HBAR    = 1.0545718176461565 × mathPow(10.0, 0.0 - 34.0);      # reduced Planck constant h/(2*pi) [J*s]
+`USQ_ECHARGE = 1.602176634 × mathPow(10.0, 0.0 - 19.0);             # elementary charge [C] (exact)
+`USQ_KB      = 1.380649 × mathPow(10.0, 0.0 - 23.0);                # Boltzmann constant [J/K] (exact)
+`USQ_NA      = 6.02214076 × mathPow(10.0, 23.0);                    # Avogadro constant [mol^-1] (exact)
+`USQ_G       = 6.67430 × mathPow(10.0, 0.0 - 11.0);                 # Newtonian gravitation [m^3/(kg*s^2)]
+`USQ_ALPHA   = 0.0072973525693;                                     # fine-structure constant α (dimensionless!)
+`USQ_EPS0    = 8.8541878128 × mathPow(10.0, 0.0 - 12.0);            # vacuum permittivity [F/m]
+`USQ_MU0     = 1.25663706212 × mathPow(10.0, 0.0 - 6.0);            # vacuum permeability [N/A^2]
+`USQ_ME      = 9.1093837015 × mathPow(10.0, 0.0 - 31.0);            # electron mass [kg]
+`USQ_MP      = 1.67262192369 × mathPow(10.0, 0.0 - 27.0);           # proton mass [kg]
+`USQ_G0      = 9.80665;                                             # standard gravity [m/s^2] (exact)
+`USQ_PI      = 3.14159265358979323846;
+
+# A UnitSystem trivializes the 8 base torsors (L, M, T, Q, Θ, N, J, Angle) + EM conventions (λ, α_L)
+# relative to SI: each scale gives the SI value of 1 unit in this system!
+`UnitSystem = < :
+  `name : String;
+  `lenSI : Float64;      # 1 length unit in meters
+  `massSI : Float64;     # 1 mass unit in kg
+  `timeSI : Float64;     # 1 time unit in seconds
+  `chargeSI : Float64;   # 1 charge unit in Coulombs
+  `tempSI : Float64;     # 1 temperature unit in Kelvin
+  `molSI : Float64;      # 1 amount unit in moles
+  `lumSI : Float64;      # 1 luminosity unit in candela
+  `angSI : Float64;      # 1 angle unit in radians
+  `lambdaEM : Float64;   # rationalization constant: 1 (SI/HL) vs 4*pi (Gaussian/ESU/EMU)
+  `alphaL : Float64;     # Lorentz force factor: 1 (SI/ESU/EMU) vs 1/c (Gaussian/HL)
+  `g0SI : Float64;       # standard gravity scale in this system
+>;
+
+# 8-exponent USQ Quantity: dim = [L, M, T, Q, Θ, N, J, Angle]
+`USQVal = < :
+  `val : Float64;
+  `dim : List(Int);      # 8 integer exponents: [L, M, T, Q, Θ, N, J, θ]
+  `sys : UnitSystem;
+>;
+
+`isUSQVal = { Any`x =>> Bool : valTag(x) == "struct:USQVal" };
+
+# --- Canonical Unit Systems (Trivializations of the USQ Torsor Lattice) ---
+
+`SYS_SI = @<UnitSystem :
+  name = "SI";
+  lenSI = 1.0; massSI = 1.0; timeSI = 1.0;
+  chargeSI = 1.0; tempSI = 1.0; molSI = 1.0; lumSI = 1.0; angSI = 1.0;
+  lambdaEM = 1.0; alphaL = 1.0; g0SI = USQ_G0;
+>;
+
+# Gaussian CGS: cm, g, s, statC (= 10 / c C), K, mol, cd, rad; unrationalized (λ = 4π), α_L = 1/c
+`SYS_GAUSSIAN = @<UnitSystem :
+  name = "Gaussian";
+  lenSI = 0.01; massSI = 0.001; timeSI = 1.0;
+  chargeSI = floatDiv(0.1, USQ_C); tempSI = 1.0; molSI = 1.0; lumSI = 1.0; angSI = 1.0;
+  lambdaEM = 4.0 × USQ_PI; alphaL = floatDiv(1.0, USQ_C); g0SI = USQ_G0;
+>;
+
+# Heaviside-Lorentz (rationalized CGS): λ = 1, α_L = 1/c, q_HL = q_G / sqrt(4π)
+`SYS_HL = @<UnitSystem :
+  name = "HeavisideLorentz";
+  lenSI = 0.01; massSI = 0.001; timeSI = 1.0;
+  chargeSI = floatDiv(0.1, USQ_C × mathSqrt(4.0 × USQ_PI));
+  tempSI = 1.0; molSI = 1.0; lumSI = 1.0; angSI = 1.0;
+  lambdaEM = 1.0; alphaL = floatDiv(1.0, USQ_C); g0SI = USQ_G0;
+>;
+
+# Planck Units: c = ħ = G = k_B = 1/(4πε_0) = 1
+`PLANCK_LEN  = mathSqrt(floatDiv(USQ_HBAR × USQ_G, USQ_C × USQ_C × USQ_C));
+`PLANCK_MASS = mathSqrt(floatDiv(USQ_HBAR × USQ_C, USQ_G));
+`PLANCK_TIME = floatDiv(PLANCK_LEN, USQ_C);
+`PLANCK_CHG  = mathSqrt(4.0 × USQ_PI × USQ_EPS0 × USQ_HBAR × USQ_C);
+`PLANCK_TEMP = floatDiv(PLANCK_MASS × USQ_C × USQ_C, USQ_KB);
+
+`SYS_PLANCK = @<UnitSystem :
+  name = "Planck";
+  lenSI = PLANCK_LEN; massSI = PLANCK_MASS; timeSI = PLANCK_TIME;
+  chargeSI = PLANCK_CHG; tempSI = PLANCK_TEMP; molSI = 1.0; lumSI = 1.0; angSI = 1.0;
+  lambdaEM = 4.0 × USQ_PI; alphaL = 1.0; g0SI = USQ_G0;
+>;
+
+# Hartree Atomic Units: m_e = e = ħ = 1/(4πε_0) = 1
+`BOHR_RADIUS  = floatDiv(USQ_HBAR, USQ_ME × USQ_C × USQ_ALPHA);
+`HARTREE_ENG  = USQ_ME × USQ_C × USQ_C × USQ_ALPHA × USQ_ALPHA;
+`HARTREE_TIME = floatDiv(USQ_HBAR, HARTREE_ENG);
+`HARTREE_TEMP = floatDiv(HARTREE_ENG, USQ_KB);
+
+`SYS_HARTREE = @<UnitSystem :
+  name = "Hartree";
+  lenSI = BOHR_RADIUS; massSI = USQ_ME; timeSI = HARTREE_TIME;
+  chargeSI = USQ_ECHARGE; tempSI = HARTREE_TEMP; molSI = 1.0; lumSI = 1.0; angSI = 1.0;
+  lambdaEM = 4.0 × USQ_PI; alphaL = 1.0; g0SI = USQ_G0;
+>;
+
+# Imperial / FPS Engineering System: ft, lbm, s, C, °R, mol, cd, rad
+`SYS_IMPERIAL = @<UnitSystem :
+  name = "Imperial";
+  lenSI = 0.3048; massSI = 0.45359237; timeSI = 1.0;
+  chargeSI = 1.0; tempSI = floatDiv(5.0, 9.0); molSI = 1.0; lumSI = 1.0; angSI = 1.0;
+  lambdaEM = 1.0; alphaL = 1.0; g0SI = USQ_G0;
+>;
+
+# --- USQ Dimension Arithmetic & System Conversions ---
+
+`usqDimAdd = { List(Int)`a * List(Int)`b ~>> List(Int) :
+  `out = local List(Int) [];
+  `i = local Nat 0;
+  `loop = { : ({ : i.get >= 8; unit } ~ { : out := listAppend(out.get, a.at(i.get) + b.at(i.get)); i +:= 1; loop() })(unit) };
+  loop();
+  out.get
+};
+
+`usqDimSub = { List(Int)`a * List(Int)`b ~>> List(Int) :
+  `out = local List(Int) [];
+  `i = local Nat 0;
+  `loop = { : ({ : i.get >= 8; unit } ~ { : out := listAppend(out.get, a.at(i.get) - b.at(i.get)); i +:= 1; loop() })(unit) };
+  loop();
+  out.get
+};
+
+`usqScaleToSI = { UnitSystem`sys * List(Int)`dim ~>> Float64 :
+  `bases = [sys.lenSI, sys.massSI, sys.timeSI, sys.chargeSI, sys.tempSI, sys.molSI, sys.lumSI, sys.angSI];
+  `acc = local(Float64, 1.0);
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= 8; unit } ~
+     { :
+       `e = dim.at(i.get);
+       ({ : e ≠ 0; acc := acc.get × mathPow(bases.at(i.get), intToFloat(e)) } ~ { : unit })(unit);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  acc.get
+};
+
+# Bidirectional conversion morphism between any two UnitSystems (preserving physical invariants!)
+`usqConvert = { USQVal`q * UnitSystem`targetSys ~>> USQVal :
+  `siVal = q.val × usqScaleToSI(q.sys, q.dim);
+  `newVal = floatDiv(siVal, usqScaleToSI(targetSys, q.dim));
+  @<USQVal : val = newVal; dim = q.dim; sys = targetSys;>
+};
+
+`usqQty = { Any`v * List(Int)`dim * UnitSystem`sys ~>> USQVal :
+  @<USQVal : val = cfToFloat(v); dim = dim; sys = sys;>
+};
+
+`usqAddSub = { USQVal`a * USQVal`b * Bool`isSub ~>> USQVal :
+  a.dim = b.dim;
+  `bInA = ({ : a.sys.name = b.sys.name; b } ~ { : usqConvert(b, a.sys) })(unit);
+  `nv = ({ : isSub = Bool.true; a.val - bInA.val } ~ { : a.val + bInA.val })(unit);
+  @<USQVal : val = nv; dim = a.dim; sys = a.sys;>
+};
+
+`usqMulDiv = { USQVal`a * USQVal`b * Bool`isDiv ~>> USQVal :
+  `bInA = ({ : a.sys.name = b.sys.name; b } ~ { : usqConvert(b, a.sys) })(unit);
+  `nd = ({ : isDiv = Bool.true; usqDimSub(a.dim, b.dim) } ~ { : usqDimAdd(a.dim, b.dim) })(unit);
+  `nv = ({ : isDiv = Bool.true; floatDiv(a.val, bInA.val) } ~ { : a.val × bInA.val })(unit);
+  @<USQVal : val = nv; dim = nd; sys = a.sys;>
+};
+
+# Dimensionless fundamental couplings (invariant across ALL unit systems!)
+`usqCouplings = { Unit _ ~>> Any :
+  `muPE = floatDiv(USQ_MP, USQ_ME);
+  `alphaG = floatDiv(USQ_G × USQ_ME × USQ_ME, USQ_HBAR × USQ_C);
+  @< :
+    `alphaFS = USQ_ALPHA;       # ≈ 1 / 137.036
+    `muPE    = muPE;            # m_p / m_e ≈ 1836.15267
+    `alphaG  = alphaG;          # gravitational coupling (m_e / m_P)^2 ≈ 1.7518e-45
+  >
+};
+
+# Convenient USQ namespace record (base dimensions & constants)
+`USQ = @< :
+  `SI = SYS_SI;
+  `Gaussian = SYS_GAUSSIAN;
+  `HeavisideLorentz = SYS_HL;
+  `Planck = SYS_PLANCK;
+  `Hartree = SYS_HARTREE;
+  `Imperial = SYS_IMPERIAL;
+  `c = usqQty(USQ_C, [1, 0, 0 - 1, 0, 0, 0, 0, 0], SYS_SI);
+  `hbar = usqQty(USQ_HBAR, [2, 1, 0 - 1, 0, 0, 0, 0, 0 - 1], SYS_SI);
+  `G = usqQty(USQ_G, [3, 0 - 1, 0 - 2, 0, 0, 0, 0, 0], SYS_SI);
+  `kB = usqQty(USQ_KB, [2, 1, 0 - 2, 0, 0 - 1, 0, 0, 0], SYS_SI);
+  `eCharge = usqQty(USQ_ECHARGE, [0, 0, 0, 1, 0, 0, 0, 0], SYS_SI);
+  `me = usqQty(USQ_ME, [0, 1, 0, 0, 0, 0, 0, 0], SYS_SI);
+  `mp = usqQty(USQ_MP, [0, 1, 0, 0, 0, 0, 0, 0], SYS_SI);
+  `rad = usqQty(1.0, [0, 0, 0, 0, 0, 0, 0, 1], SYS_SI);
+  `sr  = usqQty(1.0, [0, 0, 0, 0, 0, 0, 0, 2], SYS_SI);
+  `deg = usqQty(floatDiv(USQ_PI, 180.0), [0, 0, 0, 0, 0, 0, 0, 1], SYS_SI);
+  `couplings = usqCouplings(unit);
+>;
+
+%^export all

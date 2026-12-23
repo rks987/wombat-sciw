@@ -1,0 +1,234 @@
+# wlib/sciw/ode.wh -- Pure Lazy `Stream`-Based ODE, Adaptive RK4(5), Symplectic
+#                     Stormer-Verlet, and Geometric Lie-Group (Rotor/Motor) Integrators
+#
+# Leverages Wombat4's native pure lazy streams (`{' ... yield(...) }`) so ODE
+# trajectories are composable, memory-O(1), deterministic, and directly parallelizable
+# across parameter sweeps via `parMap`!
+
+%^package wombat.sciw.ode
+
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+%^import wombat.sciw.ga
+
+# Internal state-vector arithmetic helpers (works uniformly on Float64, TensorVal, and FloatMV!)
+`odeScale = { Any`y * Float64`s ~>> Any :
+  ({ : isTensorVal(y) = Bool.true; tensorScale(y, s) } ~
+   { : isFloatMV(y) = Bool.true; gaScale(y, s) } ~
+   { : cfToFloat(y) × s })(unit)
+};
+
+`odeAdd = { Any`a * Any`b ~>> Any :
+  ({ : isTensorVal(a) = Bool.true; tensorAddSub(a, b, Bool.false) } ~
+   { : isFloatMV(a) = Bool.true; gaAddSub2(a, b, Bool.false) } ~
+   { : cfToFloat(a) + cfToFloat(b) })(unit)
+};
+
+`odeSub = { Any`a * Any`b ~>> Any :
+  ({ : isTensorVal(a) = Bool.true; tensorAddSub(a, b, Bool.true) } ~
+   { : isFloatMV(a) = Bool.true; gaAddSub2(a, b, Bool.true) } ~
+   { : cfToFloat(a) - cfToFloat(b) })(unit)
+};
+
+`odeNorm = { Any`a ~>> Float64 :
+  ({ : isTensorVal(a) = Bool.true; tensorNorm(a) } ~
+   { : isFloatMV(a) = Bool.true; gaNorm1(a) } ~
+   { : mathAbs(cfToFloat(a)) })(unit)
+};
+
+# Single classical RK4 step: (t, y) -> (t + dt, y_next)
+`rk4Step = { Any`rhs * Float64`t * Any`y * Float64`dt ~>> (Float64 * Any) :
+  `k1 = rhs(t, y);
+  `k2 = rhs(t + 0.5 × dt, odeAdd(y, odeScale(k1, 0.5 × dt)));
+  `k3 = rhs(t + 0.5 × dt, odeAdd(y, odeScale(k2, 0.5 × dt)));
+  `k4 = rhs(t + dt, odeAdd(y, odeScale(k3, dt)));
+  `s1 = odeAdd(k1, odeScale(k2, 2.0));
+  `s2 = odeAdd(s1, odeScale(k3, 2.0));
+  `s3 = odeAdd(s2, k4);
+  (t + dt, odeAdd(y, odeScale(s3, floatDiv(dt, 6.0))))
+};
+
+# 1. Pure Lazy Stream RK4 Integrator (`{' ... yield((t, y)) }`) — mechanically total & pure!
+`rk4StreamFrom = { Any`rhs * Float64`dt * Float64`t * Any`y * Nat`rem =>> Stream(Any) :
+  ({ : rem = 0; {' Any : yield((t, y)) } } ~
+   { :
+     {' Any :
+       yield((t, y));
+       (`tn, `yn) = rk4Step(rhs, t, y, dt);
+       yieldFrom(rk4StreamFrom(rhs, dt, tn, yn, rem - 1))
+     }
+   })(unit)
+};
+
+`rk4Stream = { Any`rhs * Any`y0 * Any`t0Val * Any`dtVal * Nat`nSteps ~>> Stream(Any) :
+  rk4StreamFrom(rhs, cfToFloat(dtVal), cfToFloat(t0Val), y0, nSteps)
+};
+
+`rk4Solve = { Any`rhs * Any`y0 * Any`t0Val * Any`tEndVal * Nat`nSteps ~>> List(Any) :
+  nSteps >= 1;
+  `t0 = cfToFloat(t0Val);
+  `tEnd = cfToFloat(tEndVal);
+  `dt = floatDiv(tEnd - t0, intToFloat(nSteps));
+  `t = local(Float64, t0);
+  `y = local(Any, y0);
+  `out = local List(Any) [(t0, y0)];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= nSteps; unit } ~
+     { :
+       (`tn, `yn) = rk4Step(rhs, t.get, y.get, dt);
+       t := tn; y := yn;
+       out := listAppend(out.get, (tn, yn));
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  out.get
+};
+
+# 2. Adaptive Dormand-Prince RK4(5) Integrator (automatic error-controlled step sizing!)
+`rk45Solve = { Any`rhs * Any`y0 * Any`t0Val * Any`tEndVal * Any`rtolVal * Any`atolVal ~>> List(Any) :
+  `t0 = cfToFloat(t0Val);
+  `tEnd = cfToFloat(tEndVal);
+  `rtol = cfToFloat(rtolVal);
+  `atol = cfToFloat(atolVal);
+  `t = local(Float64, t0);
+  `y = local(Any, y0);
+  `h = local(Float64, floatDiv(tEnd - t0, 20.0));
+  `out = local List(Any) [(t0, y0)];
+  `steps = local Nat 0;
+  `loop = { :
+    ({ : t.get >= tEnd - 0.0000000000001; unit } ~
+     { : steps.get >= 50000; unit } ~
+     { :
+       `dt = ({ : t.get + h.get > tEnd; tEnd - t.get } ~ { : h.get })(unit);
+       `tc = t.get; `yc = y.get;
+       `k1 = rhs(tc, yc);
+       `k2 = rhs(tc + floatDiv(1.0, 5.0) × dt, odeAdd(yc, odeScale(k1, floatDiv(1.0, 5.0) × dt)));
+       `y3 = odeAdd(yc, odeAdd(odeScale(k1, floatDiv(3.0, 40.0) × dt), odeScale(k2, floatDiv(9.0, 40.0) × dt)));
+       `k3 = rhs(tc + floatDiv(3.0, 10.0) × dt, y3);
+       `y4 = odeAdd(yc, odeAdd(odeAdd(odeScale(k1, floatDiv(44.0, 45.0) × dt), odeScale(k2, floatDiv(0.0 - 56.0, 15.0) × dt)), odeScale(k3, floatDiv(32.0, 9.0) × dt)));
+       `k4 = rhs(tc + floatDiv(4.0, 5.0) × dt, y4);
+       `y5 = odeAdd(yc, odeAdd(odeAdd(odeAdd(
+               odeScale(k1, floatDiv(19372.0, 6561.0) × dt),
+               odeScale(k2, floatDiv(0.0 - 25360.0, 2187.0) × dt)),
+               odeScale(k3, floatDiv(64448.0, 6561.0) × dt)),
+               odeScale(k4, floatDiv(0.0 - 212.0, 729.0) × dt)));
+       `k5 = rhs(tc + floatDiv(8.0, 9.0) × dt, y5);
+       `y6 = odeAdd(yc, odeAdd(odeAdd(odeAdd(odeAdd(
+               odeScale(k1, floatDiv(9017.0, 3168.0) × dt),
+               odeScale(k2, floatDiv(0.0 - 355.0, 33.0) × dt)),
+               odeScale(k3, floatDiv(46732.0, 5247.0) × dt)),
+               odeScale(k4, floatDiv(49.0, 176.0) × dt)),
+               odeScale(k5, floatDiv(0.0 - 5103.0, 18656.0) × dt)));
+       `k6 = rhs(tc + dt, y6);
+       # 5th-order solution
+       `y5th = odeAdd(yc, odeAdd(odeAdd(odeAdd(odeAdd(
+                 odeScale(k1, floatDiv(35.0, 384.0) × dt),
+                 odeScale(k3, floatDiv(500.0, 1113.0) × dt)),
+                 odeScale(k4, floatDiv(125.0, 192.0) × dt)),
+                 odeScale(k5, floatDiv(0.0 - 2187.0, 6784.0) × dt)),
+                 odeScale(k6, floatDiv(11.0, 84.0) × dt)));
+       `k7 = rhs(tc + dt, y5th);
+       # 4th-order embedded error estimate
+       `errV = odeAdd(odeAdd(odeAdd(odeAdd(odeAdd(
+                 odeScale(k1, floatDiv(71.0, 57600.0) × dt),
+                 odeScale(k3, floatDiv(0.0 - 71.0, 16695.0) × dt)),
+                 odeScale(k4, floatDiv(71.0, 1920.0) × dt)),
+                 odeScale(k5, floatDiv(0.0 - 17253.0, 339200.0) × dt)),
+                 odeScale(k6, floatDiv(22.0, 525.0) × dt)),
+                 odeScale(k7, floatDiv(0.0 - 1.0, 40.0) × dt));
+       `scale = atol + rtol × ({ : odeNorm(y5th) >= odeNorm(yc); odeNorm(y5th) } ~ { : odeNorm(yc) })(unit);
+       `errRatio = floatDiv(odeNorm(errV), scale);
+       ({ : errRatio <= 1.0;
+          t := tc + dt;
+          y := y5th;
+          out := listAppend(out.get, (t.get, y5th));
+          `fac = ({ : errRatio < 0.000001; 4.0 } ~ { : 0.9 × mathPow(errRatio, 0.0 - 0.2) })(unit);
+          `facC = ({ : fac > 4.0; 4.0 } ~ { : fac < 0.2; 0.2 } ~ { : fac })(unit);
+          h := dt × facC
+        } ~
+        { :
+          `fac = 0.9 × mathPow(errRatio, 0.0 - 0.25);
+          `facC = ({ : fac < 0.1; 0.1 } ~ { : fac })(unit);
+          h := dt × facC
+        })(unit);
+       steps +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  out.get
+};
+
+# 3. Structure-Preserving Symplectic Stormer-Verlet Integrator
+#    Integrates Hamiltonian system q' = p, p' = -gradV(q) conserving energy with zero secular drift!
+`verletSolve = { Any`gradV * Any`q0 * Any`p0 * Any`t0Val * Any`tEndVal * Nat`nSteps ~>> List(Any) :
+  nSteps >= 1;
+  `t0 = cfToFloat(t0Val);
+  `tEnd = cfToFloat(tEndVal);
+  `dt = floatDiv(tEnd - t0, intToFloat(nSteps));
+  `t = local(Float64, t0);
+  `q = local(Any, q0);
+  `p = local(Any, p0);
+  `out = local List(Any) [(t0, q0, p0)];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= nSteps; unit } ~
+     { :
+       `f0 = gradV(q.get);
+       `pHalf = odeSub(p.get, odeScale(f0, 0.5 × dt));
+       `qNext = odeAdd(q.get, odeScale(pHalf, dt));
+       `f1 = gradV(qNext);
+       `pNext = odeSub(pHalf, odeScale(f1, 0.5 × dt));
+       t := t.get + dt;
+       q := qNext;
+       p := pNext;
+       out := listAppend(out.get, (t.get, qNext, pNext));
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  out.get
+};
+
+# 4. Geometric Lie-Group Integrator (Munthe-Kaas RK4 on Rotor / Motor / Spin Manifolds!)
+#    Solves dR/dt = (-1/2) * Omega(t, R) * R  staying EXACTLY on Spin(p,q,r) (R * R† == 1)!
+`lieGroupRK4 = { Any`omegaFn * FloatMV`r0 * Any`t0Val * Any`tEndVal * Nat`nSteps ~>> List(Any) :
+  nSteps >= 1;
+  `t0 = cfToFloat(t0Val);
+  `tEnd = cfToFloat(tEndVal);
+  `dt = floatDiv(tEnd - t0, intToFloat(nSteps));
+  `t = local(Float64, t0);
+  `r = local(FloatMV, r0);
+  `out = local List(Any) [(t0, r0)];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= nSteps; unit } ~
+     { :
+       `tc = t.get; `rc = r.get;
+       # Lie-algebra generator A(t, R) = (-1/2) * Omega(t, R)
+       `k1 = gaScale(omegaFn(tc, rc), 0.0 - 0.5);
+       `r2 = gaGp(gaExp1(gaScale(k1, 0.5 × dt)), rc);
+       `k2 = gaScale(omegaFn(tc + 0.5 × dt, r2), 0.0 - 0.5);
+       `r3 = gaGp(gaExp1(gaScale(k2, 0.5 × dt)), rc);
+       `k3 = gaScale(omegaFn(tc + 0.5 × dt, r3), 0.0 - 0.5);
+       `r4 = gaGp(gaExp1(gaScale(k3, dt)), rc);
+       `k4 = gaScale(omegaFn(tc + dt, r4), 0.0 - 0.5);
+       # Munthe-Kaas 4th-order dexpinv correction: + (dt/6) * [k1, k4] / 2 (simplified commutator term)
+       `sumK = gaAddSub2(gaAddSub2(gaAddSub2(k1, gaScale(k2, 2.0), Bool.false), gaScale(k3, 2.0), Bool.false), k4, Bool.false);
+       `comm14 = gaAddSub2(gaGp(k1, k4), gaGp(k4, k1), Bool.true);
+       `bStep = gaAddSub2(gaScale(sumK, floatDiv(dt, 6.0)), gaScale(comm14, floatDiv(dt × dt, 12.0)), Bool.false);
+       `rNext = gaGp(gaExp1(bStep), rc);
+       t := tc + dt;
+       r := rNext;
+       out := listAppend(out.get, (t.get, rNext));
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  out.get
+};
+
+%^export all

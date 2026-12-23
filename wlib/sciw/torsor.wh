@@ -7,8 +7,10 @@
 %^import wombat.std.list
 %^import wombat.std.math
 %^import wombat.sciw.rat
+%^import wombat.sciw.interval
 %^import wombat.sciw.linalg
 %^import wombat.sciw.ga
+%^import wombat.sciw.ga_ext
 
 `PointVal = < :
   `coords : List(Float64);
@@ -275,6 +277,8 @@
   `uv = asFloatVal(u.val);
   ({ : isTensorVal(q.val) = Bool.true; tensorScale(q.val, floatDiv(1.0, uv)) } ~
    { : isFloatMV(q.val) = Bool.true; gaScale(q.val, floatDiv(1.0, uv)) } ~
+   { : isSpaceMV(q.val) = Bool.true; smvScale(q.val, floatDiv(1.0, uv)) } ~
+   { : isIntervalVal(q.val) = Bool.true; ivDiv(q.val, ivPoint(uv)) } ~
    { : floatDiv(asFloatVal(q.val), uv) })(unit)
 };
 

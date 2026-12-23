@@ -30,6 +30,8 @@
 `{["-"](82)} = $builtin.sciwNeg;
 `{(95)["ᵀ"]} = $builtin.transpose;
 `{(95)["†"]} = $builtin.gaReverse;
+`{["⋆"](90)} = $builtin.gaHodge;
+`{(78)["⊕" repeating1 prepend](78)} = $builtin.spaceDirectSum;
 
 # --- Elementary mathematical constants & functions ---
 `pi = $builtin.mathPi;
@@ -38,10 +40,27 @@
 `sin   = $builtin.mathSin;
 `cos   = $builtin.mathCos;
 `tan   = $builtin.mathTan;
+`asin  = $builtin.mathAsin;
+`acos  = $builtin.mathAcos;
+`atan  = $builtin.mathAtan;
+`sinh  = $builtin.mathSinh;
+`cosh  = $builtin.mathCosh;
+`tanh  = $builtin.mathTanh;
 `exp   = $builtin.mathExp;
 `log   = $builtin.mathLog;
 `abs   = $builtin.mathAbs;
 `atan2 = $builtin.mathAtan2;
+
+# --- Outward-Rounded Validated Intervals (`IntervalVal`) ---
+`ivMake     = $builtin.ivMake;
+`ivPoint    = $builtin.ivPoint;
+`ivMid      = $builtin.ivMid;
+`ivRad      = $builtin.ivRad;
+`ivWidth    = $builtin.ivWidth;
+`ivContains = $builtin.ivContains;
+`ivSubset   = $builtin.ivSubset;
+`ivHull     = $builtin.ivHull;
+`ivInter    = $builtin.ivInter;
 
 # --- Vectors, Matrices & Variance-Tracked Tensors ---
 `Tensor = $builtin.Tensor : Type;
@@ -66,6 +85,33 @@
 `einsum = $builtin.einsum;
 `isSymmetric = $builtin.isSymmetric;
 `isAntisymmetric = $builtin.isAntisymmetric;
+`cholesky = $builtin.cholesky;
+`qr = $builtin.qr;
+`eigSym = $builtin.eigSym;
+`svd = $builtin.svd;
+`sparseCSR = $builtin.sparseCSR;
+`sparseFromDense = $builtin.sparseFromDense;
+`sparseToDense = $builtin.sparseToDense;
+`spmv = $builtin.spmv;
+`cgSolve = $builtin.cgSolve;
+`bicgstabSolve = $builtin.bicgstabSolve;
+
+# --- Generalized Metric Spaces, Null Splits, Duals & Subspace Embeddings ---
+`sigSpace = $builtin.sigSpace;
+`diagSpace = $builtin.diagSpace;
+`metricSpace = $builtin.metricSpace;
+`cgaNullSpace = $builtin.cgaNullSpace;
+`dualSpace = $builtin.dualSpace;
+`motherSpace = $builtin.motherSpace;
+`makeSpaceAlg = $builtin.makeSpaceAlg;
+`cgaNullPoint = $builtin.cgaNullPoint;
+`spaceMetricMatrix = $builtin.spaceMetricMatrix;
+`spaceInvMetricMatrix = $builtin.spaceInvMetricMatrix;
+`flatVec = $builtin.flatVec;
+`sharpCovec = $builtin.sharpCovec;
+`subspaceEmbed = $builtin.subspaceEmbed;
+`embedSpaceMV = $builtin.embedSpaceMV;
+`projectSpaceMV = $builtin.projectSpaceMV;
 
 # --- Geometric Algebra Cl(p, q, r) & Matrix/Tensor <-> GA Bridge ---
 `Multivector = $builtin.Multivector : Type;
@@ -137,6 +183,12 @@
 `cliffordConj = $builtin.gaCliffordConj;
 `dual = $builtin.gaDual;
 `undual = $builtin.gaUndual;
+`hodge = $builtin.gaHodge;
+`factorize = $builtin.gaFactorize;
+`simplex = $builtin.simplex;
+`boundary = $builtin.boundary;
+`coboundary = $builtin.coboundary;
+`chainPair = $builtin.chainPair;
 `scalar = $builtin.gaScalar;
 `grade = $builtin.gaGrade;
 `isEven = $builtin.gaIsEven;
@@ -201,5 +253,155 @@
   `km = km; `cm = cm; `mm = mm; `ms = ms; `hr = hr; `Hz = Hz;
   `N = newton; `J = joule; `W = watt; `Pa = Pa; `C = coulomb; `V = volt;
 >;
+
+# --- Phase 2: Automatic Differentiation (Duals, Levi-Civita Field R, Lenses & Reverse Tape) ---
+`dual             = $builtin.dual;
+`deriv            = $builtin.deriv;
+`gradFwd          = $builtin.gradFwd;
+`jacobianFwd      = $builtin.jacobianFwd;
+`lcConst          = $builtin.lcConst;
+`lcTerm           = $builtin.lcTerm;
+`lcEps            = $builtin.lcEps;
+`lcInf            = $builtin.lcInf;
+`lcCmp            = $builtin.lcCmp;
+`lcCoeff          = $builtin.lcCoeff;
+`lcStdPart        = $builtin.lcStdPart;
+`lcDeriv          = $builtin.lcDeriv;
+`lcLimit          = $builtin.lcLimit;
+`lcDiracDelta     = $builtin.lcDiracDelta;
+`lensId           = $builtin.lensId;
+`lensCompose      = $builtin.lensCompose;
+`lensSin          = $builtin.lensSin;
+`lensCos          = $builtin.lensCos;
+`lensExp          = $builtin.lensExp;
+`lensSquare       = $builtin.lensSquare;
+`lensLinear       = $builtin.lensLinear;
+`revValueAndGrad  = $builtin.revValueAndGrad;
+`revGrad          = $builtin.revGrad;
+
+# --- Phase 2: Pure-Wombat4 Symbolic Computer Algebra System (CAS) ---
+`sym              = $builtin.sym;
+`symNum           = $builtin.symNum;
+`symDiff          = $builtin.symDiff;
+`symSubst         = $builtin.symSubst;
+`symEval          = $builtin.symEval;
+`symTaylor        = $builtin.symTaylor;
+`symToLatex       = $builtin.symToLatex;
+
+# --- Phase 2: Exterior & Geometric Calculus (AD / Levi-Civita Exact) ---
+`partialDeriv     = $builtin.partialDeriv;
+`partialDeriv2    = $builtin.partialDeriv2;
+`extDeriv         = $builtin.extDeriv;
+`extDeriv2        = $builtin.extDeriv2;
+`vecDeriv         = $builtin.vecDeriv;
+`interiorProd     = $builtin.interiorProd;
+`lieDeriv         = $builtin.lieDeriv;
+`codiff           = $builtin.codiff;
+`hodgeLaplacian   = $builtin.hodgeLaplacian;
+
+# --- Phase 2: Stream ODE, Adaptive RK4(5), Symplectic Verlet & Lie-Group Integrators ---
+`rk4Stream        = $builtin.rk4Stream;
+`rk4Solve         = $builtin.rk4Solve;
+`rk45Solve        = $builtin.rk45Solve;
+`verletSolve      = $builtin.verletSolve;
+`lieGroupRK4      = $builtin.lieGroupRK4;
+
+# --- Phase 2: 11D Unified System of Quantities (USQ Companion Module) ---
+`USQ              = $builtin.USQ;
+`usqQty           = $builtin.usqQty;
+`usqConvert       = $builtin.usqConvert;
+`usqCouplings     = $builtin.usqCouplings;
+
+# --- Phase 3: Manifolds, Charts, Principal FrameBundles & Cartan GR ---
+`makeChart            = $builtin.makeChart;
+`makeManifold         = $builtin.makeManifold;
+`chartTransition      = $builtin.chartTransition;
+`chartJacobian        = $builtin.chartJacobian;
+`pushforward          = $builtin.pushforward;
+`pullback1Form        = $builtin.pullback1Form;
+`metricAt             = $builtin.metricAt;
+`invMetricAt          = $builtin.invMetricAt;
+`sphereManifold       = $builtin.sphereManifold;
+`torusManifold        = $builtin.torusManifold;
+`hyperbolicPlane      = $builtin.hyperbolicPlane;
+`schwarzschildManifold = $builtin.schwarzschildManifold;
+`metricDeriv1At       = $builtin.metricDeriv1At;
+`metricDeriv2At       = $builtin.metricDeriv2At;
+`christoffelAt        = $builtin.christoffelAt;
+`riemannAt            = $builtin.riemannAt;
+`ricciFromRiemann     = $builtin.ricciFromRiemann;
+`ricciAt              = $builtin.ricciAt;
+`ricciScalarAt        = $builtin.ricciScalarAt;
+`einsteinAt           = $builtin.einsteinAt;
+`kretschmannAt        = $builtin.kretschmannAt;
+`makeFrameBundle      = $builtin.makeFrameBundle;
+`schwarzschildFrameBundle = $builtin.schwarzschildFrameBundle;
+`coframeAt            = $builtin.coframeAt;
+`cartanSpinConnection = $builtin.cartanSpinConnection;
+`cartanTorsionNorm    = $builtin.cartanTorsionNorm;
+`cartanCurvatureFrames = $builtin.cartanCurvatureFrames;
+`geodesicSolve        = $builtin.geodesicSolve;
+`parallelTransport    = $builtin.parallelTransport;
+`tangentDot           = $builtin.tangentDot;
+
+# --- Phase 4: Simplicial Complexes, DEC / FEEC, Maxwell & Navier-Stokes PDEs ---
+`sparseTranspose      = $builtin.sparseTranspose;
+`makeTriMesh          = $builtin.makeTriMesh;
+`gridMesh2D           = $builtin.gridMesh2D;
+`periodicTorusMesh    = $builtin.periodicTorusMesh;
+`icosphereMesh        = $builtin.icosphereMesh;
+`annulusMesh          = $builtin.annulusMesh;
+`eulerChar            = $builtin.eulerChar;
+`meshBettiNumbers     = $builtin.meshBettiNumbers;
+`decD0                = $builtin.decD0;
+`decD1                = $builtin.decD1;
+`decStar0             = $builtin.decStar0;
+`decStar1             = $builtin.decStar1;
+`decStar2             = $builtin.decStar2;
+`decInvStar0          = $builtin.decInvStar0;
+`decInvStar1          = $builtin.decInvStar1;
+`decInvStar2          = $builtin.decInvStar2;
+`decCodiff1           = $builtin.decCodiff1;
+`decCodiff2           = $builtin.decCodiff2;
+`decLaplacian0        = $builtin.decLaplacian0;
+`decHodgeDecompose    = $builtin.decHodgeDecompose;
+`meshSample0Form      = $builtin.meshSample0Form;
+`decPoissonSolve      = $builtin.decPoissonSolve;
+`decHeatSolve         = $builtin.decHeatSolve;
+`decWaveSolve         = $builtin.decWaveSolve;
+`decMaxwellSolve      = $builtin.decMaxwellSolve;
+`decNavierStokes2D    = $builtin.decNavierStokes2D;
+
+# --- Phase 5: Pure-Wombat4 2D/3D Vector SVG Plotting & Curve/Surface DiffGeom ---
+`savePlot             = $builtin.savePlot;
+`plotGrid             = $builtin.plotGrid;
+`plotLines2D          = $builtin.plotLines2D;
+`plotCurveWithArrows2D = $builtin.plotCurveWithArrows2D;
+`plotStream2D         = $builtin.plotStream2D;
+`plotMesh2D           = $builtin.plotMesh2D;
+`primTri3D            = $builtin.primTri3D;
+`primSeg3D            = $builtin.primSeg3D;
+`primArrow3D          = $builtin.primArrow3D;
+`curvePrims3D         = $builtin.curvePrims3D;
+`gridPrims3D          = $builtin.gridPrims3D;
+`meshPrims3D          = $builtin.meshPrims3D;
+`streamPrims3D        = $builtin.streamPrims3D;
+`plotScene3D          = $builtin.plotScene3D;
+`plotLines3D          = $builtin.plotLines3D;
+`plotMesh3D           = $builtin.plotMesh3D;
+`plotWireframe3D      = $builtin.plotWireframe3D;
+`plotStream3D         = $builtin.plotStream3D;
+`plotSurfaceStream3D  = $builtin.plotSurfaceStream3D;
+`curveGeometry2D      = $builtin.curveGeometry2D;
+`planeCurveFromCurvature = $builtin.planeCurveFromCurvature;
+`bishopFrame3D        = $builtin.bishopFrame3D;
+`evalSurfaceDiffGeom  = $builtin.evalSurfaceDiffGeom;
+`gaussLinkNumber      = $builtin.gaussLinkNumber;
+`lieBracket2          = $builtin.lieBracket2;
+`lieBracket3          = $builtin.lieBracket3;
+`daRiosEvolve         = $builtin.daRiosEvolve;
+`diskMesh             = $builtin.diskMesh;
+`diskNeumannEigenmodes = $builtin.diskNeumannEigenmodes;
+`naca4Airfoil         = $builtin.naca4Airfoil;
 
 %^export all

@@ -1,0 +1,814 @@
+# wlib/sciw/mesh.wh -- Simplicial Complexes (`MeshTopology`), Discrete Exterior Calculus (DEC),
+#                      Cotangent Hodge Stars, Hodge-Helmholtz Decomposition & Betti Numbers
+#
+# Pure-Wombat4 + unboxed C99 Float64Array / SparseCSR implementation:
+#   - Any 2D planar or 3D embedded triangulated surface (`makeTriMesh`)
+#   - Built-in generators: `gridMesh2D`, `periodicTorusMesh` (T^2, chi=0, beta=[1,2,1]),
+#     `icosphereMesh` (S^2, chi=2, beta=[1,0,1]), `annulusMesh` (chi=0, beta=[1,1,0])
+#   - Exact sparse coboundary matrices d0 (E x V), d1 (F x E) satisfying d1 * d0 == 0
+#   - Exact circumcentric/barycentric Hodge stars star0, cotangent star1, inverse-area star2
+#   - Exact discrete Hodge Laplacians L0, L1, L2, Betti numbers via `eigSym` (Hodge's Theorem!),
+#     and orthogonal Discrete Hodge-Helmholtz decomposition omega = d(phi) + delta(psi) + h!
+
+%^package wombat.sciw.mesh
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.map
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+
+`MeshVal = < :
+  `name : String;
+  `embedDim : Nat;             # 2 or 3
+  `vertices : List(List(Float64));
+  `edges : List(List(Nat));    # sorted [u, v] with u < v
+  `faces : List(List(Nat));    # oriented triangles [i, j, k]
+  `d0 : SparseCSR;             # E x V coboundary (gradient)
+  `d1 : SparseCSR;             # F x E coboundary (curl)
+  `boundaryVerts : List(Bool); # true iff vertex lies on a boundary edge
+  `boundaryEdges : List(Bool); # true iff edge belongs to only 1 face
+  `star0 : Any;                # Float64Array (V): dual vertex areas
+  `star1 : Any;                # Float64Array (E): cotangent Hodge star |*e| / |e|
+  `star2 : Any;                # Float64Array (F): 1 / Area(f)
+  `faceAreas : Any;            # Float64Array (F): Area(f)
+  `edgeLengths : Any;          # Float64Array (E): |e|
+>;
+
+`isMeshVal = { Any`x =>> Bool : valTag(x) == "struct:MeshVal" };
+
+# --- Internal SparseCSR Helpers (transpose, scaled-diagonal product, SpMM) ---
+
+`sparseTranspose = { SparseCSR`a ~>> SparseCSR :
+  `nr = a.rows; `nc = a.cols;
+  # Collect per-column lists of (row, val) in a Map(Nat, List(Any))
+  `colsMap = local(Map(Nat, List(Any)), emptyMap);
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get >= nr; unit } ~
+     { :
+       `k = local(Nat, a.rowPtr.at(r.get));
+       `endK = a.rowPtr.at(r.get + 1);
+       `kL = { :
+         ({ : k.get >= endK; unit } ~
+          { :
+            `c = a.colIdx.at(k.get);
+            `v = f64Get(a.vals, k.get);
+            `prev = ({ : colsMap.get.has(c) = Bool.true; colsMap.get.get(c) } ~ { : [] })(unit);
+            colsMap := colsMap.get.put(c, listAppend(prev, (r.get, v)));
+            k +:= 1; kL()
+          })(unit)
+       };
+       kL();
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  `cm = colsMap.get;
+  `rp = local List(Nat) [0];
+  `ci = local List(Nat) [];
+  `vs = local List(Float64) [];
+  `c = local Nat 0;
+  `cL = { :
+    ({ : c.get >= nc; unit } ~
+     { :
+       ({ : cm.has(c.get) = Bool.true;
+          for `pair in cm.get(c.get) do
+            (`rowIdx, `val) = pair;
+            ci := listAppend(ci.get, rowIdx);
+            vs := listAppend(vs.get, val)
+          od
+        } ~ { : unit })(unit);
+       rp := listAppend(rp.get, ci.get.length);
+       c +:= 1; cL()
+     })(unit)
+  };
+  cL();
+  @<SparseCSR : rows = nc; cols = nr; rowPtr = rp.get; colIdx = ci.get; vals = f64FromList(vs.get);>
+};
+
+# Build A^T * diag(w) * A as SparseCSR (exact SPD stiffness/Gram assembly!)
+`sparseAtDiagA = { SparseCSR`a * Any`wArr ~>> SparseCSR :
+  `at = sparseTranspose(a);
+  `m = a.cols;
+  `rp = local List(Nat) [0];
+  `ci = local List(Nat) [];
+  `vs = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= m; unit } ~
+     { :
+       # Accumulate row i of A^T * diag(w) * A in a map col -> val
+       `rowAcc = local(Map(Nat, Float64), emptyMap);
+       `k = local(Nat, at.rowPtr.at(i.get));
+       `endK = at.rowPtr.at(i.get + 1);
+       `kL = { :
+         ({ : k.get >= endK; unit } ~
+          { :
+            `e = at.colIdx.at(k.get);
+            `ai = f64Get(at.vals, k.get) × f64Get(wArr, e);
+            `p = local(Nat, a.rowPtr.at(e));
+            `endP = a.rowPtr.at(e + 1);
+            `pL = { :
+              ({ : p.get >= endP; unit } ~
+               { :
+                 `j = a.colIdx.at(p.get);
+                 `aj = f64Get(a.vals, p.get);
+                 `prev = ({ : rowAcc.get.has(j) = Bool.true; rowAcc.get.get(j) } ~ { : 0.0 })(unit);
+                 rowAcc := rowAcc.get.put(j, prev + ai × aj);
+                 p +:= 1; pL()
+               })(unit)
+            };
+            pL();
+            k +:= 1; kL()
+          })(unit)
+       };
+       kL();
+       `pairs = local List(Any) [];
+       for `pr in rowAcc.get.entries do
+         (`col, `val) = pr;
+         ({ : mathAbs(val) > 0.000000000000001; pairs := listAppend(pairs.get, (col, val)) } ~ { : unit })(unit)
+       od;
+       `sorted = sortIntPairs(pairs.get);
+       for `pr in sorted do
+         (`col, `val) = pr;
+         ci := listAppend(ci.get, col);
+         vs := listAppend(vs.get, val)
+       od;
+       rp := listAppend(rp.get, ci.get.length);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<SparseCSR : rows = m; cols = m; rowPtr = rp.get; colIdx = ci.get; vals = f64FromList(vs.get);>
+};
+
+# --- Geometry Helpers for 2D/3D Embedded Triangles ---
+
+`ptSub3 = { List(Float64)`a * List(Float64)`b ~>> List(Float64) :
+  `az = ({ : a.length >= 3; a.at(2) } ~ { : 0.0 })(unit);
+  `bz = ({ : b.length >= 3; b.at(2) } ~ { : 0.0 })(unit);
+  [a.at(0) - b.at(0), a.at(1) - b.at(1), az - bz]
+};
+
+`vec3Dot = { List(Float64)`a * List(Float64)`b ~>> Float64 :
+  a.at(0) × b.at(0) + a.at(1) × b.at(1) + a.at(2) × b.at(2)
+};
+
+`vec3CrossNorm = { List(Float64)`a * List(Float64)`b ~>> Float64 :
+  `cx = a.at(1) × b.at(2) - a.at(2) × b.at(1);
+  `cy = a.at(2) × b.at(0) - a.at(0) × b.at(2);
+  `cz = a.at(0) × b.at(1) - a.at(1) × b.at(0);
+  mathSqrt(cx × cx + cy × cy + cz × cz)
+};
+
+# Cotangent of angle at vertex C in triangle (A, B, C): cot(C) = (CA · CB) / |CA x CB|
+`triCotAt = { List(Float64)`pA * List(Float64)`pB * List(Float64)`pC ~>> Float64 :
+  `u = ptSub3(pA, pC);
+  `v = ptSub3(pB, pC);
+  `cr = vec3CrossNorm(u, v);
+  ({ : cr <= 0.000000000000001; 0.0 } ~ { : floatDiv(vec3Dot(u, v), cr) })(unit)
+};
+
+`edgeKey = { Nat`u * Nat`v ~>> String :
+  ({ : u < v; toString(u) + ":" + toString(v) } ~ { : toString(v) + ":" + toString(u) })(unit)
+};
+
+# =========================================================================
+# 1. General Simplicial Triangulated Mesh Builder (`makeTriMesh`)
+# =========================================================================
+
+`makeTriMesh = { String`name * List(Any)`vertsRaw * List(Any)`facesRaw ~>> MeshVal :
+  `nV = vertsRaw.length;
+  `verts = local List(List(Float64)) [];
+  `embDim = local Nat 2;
+  for `vr in vertsRaw do
+    `row = local List(Float64) [];
+    for `c in vr do row := listAppend(row.get, cfToFloat(c)) od;
+    ({ : row.get.length >= 3; embDim := 3 } ~ { : unit })(unit);
+    verts := listAppend(verts.get, row.get)
+  od;
+  `vL = verts.get;
+
+  `faces = local List(List(Nat)) [];
+  for `fr in facesRaw do
+    faces := listAppend(faces.get, [fr.at(0), fr.at(1), fr.at(2)])
+  od;
+  `fL = faces.get;
+  `nF = fL.length;
+
+  # Extract canonical undirected edges (u < v) and track face incidence counts + cotangents
+  `edgeMap = local(Map(String, Nat), emptyMap);
+  `edgeList = local List(List(Nat)) [];
+  `edgeCount = local(Map(Nat, Nat), emptyMap);
+  `edgeCotSum = local(Map(Nat, Float64), emptyMap);
+
+  `registerEdge = { Nat`u * Nat`v * Float64`cotOpp ~>> (Nat * Float64) :
+    `a = ({ : u < v; u } ~ { : v })(unit);
+    `b = ({ : u < v; v } ~ { : u })(unit);
+    `sgn = ({ : u < v; 1.0 } ~ { : 0.0 - 1.0 })(unit);
+    `ky = toString(a) + ":" + toString(b);
+    `eid = ({ : edgeMap.get.has(ky) = Bool.true; edgeMap.get.get(ky) } ~
+            { :
+              `nid = edgeList.get.length;
+              edgeMap := edgeMap.get.put(ky, nid);
+              edgeList := listAppend(edgeList.get, [a, b]);
+              nid
+            })(unit);
+    `prevCnt = ({ : edgeCount.get.has(eid) = Bool.true; edgeCount.get.get(eid) } ~ { : 0 })(unit);
+    edgeCount := edgeCount.get.put(eid, prevCnt + 1);
+    `prevCot = ({ : edgeCotSum.get.has(eid) = Bool.true; edgeCotSum.get.get(eid) } ~ { : 0.0 })(unit);
+    edgeCotSum := edgeCotSum.get.put(eid, prevCot + 0.5 × cotOpp);
+    (eid, sgn)
+  };
+
+  `faceAreas = local(Any, f64New(nF, 0.0));
+  `star2 = local(Any, f64New(nF, 0.0));
+  `star0 = local(Any, f64New(nV, 0.0));
+
+  # Build d1 (F x E) row by row while scanning faces
+  `d1Rp = local List(Nat) [0];
+  `d1Ci = local List(Nat) [];
+  `d1Vs = local List(Float64) [];
+
+  `fi = local Nat 0;
+  `fLoop = { :
+    ({ : fi.get >= nF; unit } ~
+     { :
+       `tri = fL.at(fi.get);
+       `i0 = tri.at(0); `i1 = tri.at(1); `i2 = tri.at(2);
+       `p0 = vL.at(i0); `p1 = vL.at(i1); `p2 = vL.at(i2);
+       `area = 0.5 × vec3CrossNorm(ptSub3(p1, p0), ptSub3(p2, p0));
+       faceAreas := f64Set(faceAreas.get, fi.get, area);
+       `invA = ({ : area > 0.000000000000001; floatDiv(1.0, area) } ~ { : 0.0 })(unit);
+       star2 := f64Set(star2.get, fi.get, invA);
+       # Barycentric dual vertex area: each vertex receives area / 3
+       `a3 = floatDiv(area, 3.0);
+       star0 := f64Set(star0.get, i0, f64Get(star0.get, i0) + a3);
+       star0 := f64Set(star0.get, i1, f64Get(star0.get, i1) + a3);
+       star0 := f64Set(star0.get, i2, f64Get(star0.get, i2) + a3);
+
+       `cot2 = triCotAt(p0, p1, p2);
+       `cot0 = triCotAt(p1, p2, p0);
+       `cot1 = triCotAt(p2, p0, p1);
+       (`e01, `s01) = registerEdge(i0, i1, cot2);
+       (`e12, `s12) = registerEdge(i1, i2, cot0);
+       (`e20, `s20) = registerEdge(i2, i0, cot1);
+
+       # Sort the 3 edge columns in ascending order for canonical CSR
+       `rowPairs = sortIntPairs([(e01, s01), (e12, s12), (e20, s20)]);
+       for `pr in rowPairs do
+         (`ec, `sv) = pr;
+         d1Ci := listAppend(d1Ci.get, ec);
+         d1Vs := listAppend(d1Vs.get, sv)
+       od;
+       d1Rp := listAppend(d1Rp.get, d1Ci.get.length);
+       fi +:= 1; fLoop()
+     })(unit)
+  };
+  fLoop();
+
+  `eL = edgeList.get;
+  `nE = eL.length;
+
+  # Build d0 (E x V), star1 (cotangent Hodge star), edgeLengths, and boundary flags
+  `d0Rp = local List(Nat) [0];
+  `d0Ci = local List(Nat) [];
+  `d0Vs = local List(Float64) [];
+  `star1 = local(Any, f64New(nE, 0.0));
+  `edgeLens = local(Any, f64New(nE, 0.0));
+  `bEdges = local List(Bool) [];
+  `bVertMap = local(Map(Nat, Bool), emptyMap);
+
+  `ei = local Nat 0;
+  `eLoop = { :
+    ({ : ei.get >= nE; unit } ~
+     { :
+       `ed = eL.at(ei.get);
+       `u = ed.at(0); `v = ed.at(1);
+       # d0 row: -1 at u, +1 at v (since u < v)
+       d0Ci := listAppend(listAppend(d0Ci.get, u), v);
+       d0Vs := listAppend(listAppend(d0Vs.get, 0.0 - 1.0), 1.0);
+       d0Rp := listAppend(d0Rp.get, d0Ci.get.length);
+
+       `duv = ptSub3(vL.at(v), vL.at(u));
+       edgeLens := f64Set(edgeLens.get, ei.get, mathSqrt(vec3Dot(duv, duv)));
+       `cVal = ({ : edgeCotSum.get.has(ei.get) = Bool.true; edgeCotSum.get.get(ei.get) } ~ { : 0.0 })(unit);
+       star1 := f64Set(star1.get, ei.get, cVal);
+
+       `cnt = ({ : edgeCount.get.has(ei.get) = Bool.true; edgeCount.get.get(ei.get) } ~ { : 0 })(unit);
+       `isB = (cnt == 1);
+       bEdges := listAppend(bEdges.get, isB);
+       ({ : isB = Bool.true;
+          bVertMap := bVertMap.get.put(u, Bool.true);
+          bVertMap := bVertMap.get.put(v, Bool.true)
+        } ~ { : unit })(unit);
+       ei +:= 1; eLoop()
+     })(unit)
+  };
+  eLoop();
+
+  `bVerts = local List(Bool) [];
+  `vi = local Nat 0;
+  `vLoop = { :
+    ({ : vi.get >= nV; unit } ~
+     { :
+       `isBV = ({ : bVertMap.get.has(vi.get) = Bool.true; Bool.true } ~ { : Bool.false })(unit);
+       bVerts := listAppend(bVerts.get, isBV);
+       vi +:= 1; vLoop()
+     })(unit)
+  };
+  vLoop();
+
+  `d0CSR = @<SparseCSR : rows = nE; cols = nV; rowPtr = d0Rp.get; colIdx = d0Ci.get; vals = f64FromList(d0Vs.get);>;
+  `d1CSR = @<SparseCSR : rows = nF; cols = nE; rowPtr = d1Rp.get; colIdx = d1Ci.get; vals = f64FromList(d1Vs.get);>;
+
+  @<MeshVal :
+    name = name;
+    embedDim = embDim.get;
+    vertices = vL;
+    edges = eL;
+    faces = fL;
+    d0 = d0CSR;
+    d1 = d1CSR;
+    boundaryVerts = bVerts.get;
+    boundaryEdges = bEdges.get;
+    star0 = star0.get;
+    star1 = star1.get;
+    star2 = star2.get;
+    faceAreas = faceAreas.get;
+    edgeLengths = edgeLens.get;
+  >
+};
+
+# =========================================================================
+# 2. Built-In Topological & Geometric Mesh Generators
+# =========================================================================
+
+# 2A. 2D Rectangular Grid Mesh [0, lx] x [0, ly] with nx x ny quads (2*nx*ny right triangles)
+#     Right-triangle diagonal gives non-negative cotangents (horizontal/vertical = dy/dx, dx/dy; diag = 0!)
+`gridMesh2D = { Nat`nx * Nat`ny * Any`lxVal * Any`lyVal ~>> MeshVal :
+  `lx = cfToFloat(lxVal); `ly = cfToFloat(lyVal);
+  `dx = floatDiv(lx, intToFloat(nx));
+  `dy = floatDiv(ly, intToFloat(ny));
+  `verts = local List(Any) [];
+  `j = local Nat 0;
+  `jL = { :
+    ({ : j.get > ny; unit } ~
+     { :
+       `i = local Nat 0;
+       `iL = { :
+         ({ : i.get > nx; unit } ~
+          { : verts := listAppend(verts.get, [intToFloat(i.get) × dx, intToFloat(j.get) × dy]); i +:= 1; iL() })(unit)
+       };
+       iL();
+       j +:= 1; jL()
+     })(unit)
+  };
+  jL();
+
+  `stride = nx + 1;
+  `faces = local List(Any) [];
+  `fj = local Nat 0;
+  `fjL = { :
+    ({ : fj.get >= ny; unit } ~
+     { :
+       `fi = local Nat 0;
+       `fiL = { :
+         ({ : fi.get >= nx; unit } ~
+          { :
+            `v00 = fj.get × stride + fi.get;
+            `v10 = v00 + 1;
+            `v01 = (fj.get + 1) × stride + fi.get;
+            `v11 = v01 + 1;
+            faces := listAppend(faces.get, [v00, v10, v11]);
+            faces := listAppend(faces.get, [v00, v11, v01]);
+            fi +:= 1; fiL()
+          })(unit)
+       };
+       fiL();
+       fj +:= 1; fjL()
+     })(unit)
+  };
+  fjL();
+  makeTriMesh("Grid2D(" + toString(nx) + "x" + toString(ny) + ")", verts.get, faces.get)
+};
+
+# 2B. Closed Periodic 2-Torus T^2 Mesh (chi = 0, beta = [1, 2, 1], flat periodic metric [0, lx) x [0, ly)!)
+#     Directly sets exact flat periodic Hodge stars (avoiding wrap-around Euclidean chord distortion!)
+`periodicTorusMesh = { Nat`nx * Nat`ny * Any`lxVal * Any`lyVal ~>> MeshVal :
+  nx >= 3; ny >= 3;
+  `lx = cfToFloat(lxVal); `ly = cfToFloat(lyVal);
+  `dx = floatDiv(lx, intToFloat(nx));
+  `dy = floatDiv(ly, intToFloat(ny));
+  `nV = nx × ny;
+  `verts = local List(List(Float64)) [];
+  `j = local Nat 0;
+  `jL = { :
+    ({ : j.get >= ny; unit } ~
+     { :
+       `i = local Nat 0;
+       `iL = { :
+         ({ : i.get >= nx; unit } ~
+          { : verts := listAppend(verts.get, [intToFloat(i.get) × dx, intToFloat(j.get) × dy]); i +:= 1; iL() })(unit)
+       };
+       iL();
+       j +:= 1; jL()
+     })(unit)
+  };
+  jL();
+
+  `vid = { Nat`ix * Nat`iy =>> Nat : intMod(iy, ny) × nx + intMod(ix, nx) };
+  `faces = local List(List(Nat)) [];
+  `edgeMap = local(Map(String, Nat), emptyMap);
+  `edgeList = local List(List(Nat)) [];
+  `edgeCot = local(Map(Nat, Float64), emptyMap);
+  `edgeLenMap = local(Map(Nat, Float64), emptyMap);
+
+  `regPerEdge = { Nat`u * Nat`v * Float64`cotVal * Float64`elen ~>> (Nat * Float64) :
+    `a = ({ : u < v; u } ~ { : v })(unit);
+    `b = ({ : u < v; v } ~ { : u })(unit);
+    `sgn = ({ : u < v; 1.0 } ~ { : 0.0 - 1.0 })(unit);
+    `ky = toString(a) + ":" + toString(b);
+    `eid = ({ : edgeMap.get.has(ky) = Bool.true; edgeMap.get.get(ky) } ~
+            { :
+              `nid = edgeList.get.length;
+              edgeMap := edgeMap.get.put(ky, nid);
+              edgeList := listAppend(edgeList.get, [a, b]);
+              edgeLenMap := edgeLenMap.get.put(nid, elen);
+              nid
+            })(unit);
+    `prev = ({ : edgeCot.get.has(eid) = Bool.true; edgeCot.get.get(eid) } ~ { : 0.0 })(unit);
+    edgeCot := edgeCot.get.put(eid, prev + 0.5 × cotVal);
+    (eid, sgn)
+  };
+
+  `d1Rp = local List(Nat) [0];
+  `d1Ci = local List(Nat) [];
+  `d1Vs = local List(Float64) [];
+  `triArea = 0.5 × dx × dy;
+  `diagLen = mathSqrt(dx × dx + dy × dy);
+  `cotH = floatDiv(dy, dx);   # cot of angle opposite horizontal edge (len dx) in right triangle
+  `cotV = floatDiv(dx, dy);   # cot of angle opposite vertical edge (len dy) in right triangle
+
+  `fj = local Nat 0;
+  `fjL = { :
+    ({ : fj.get >= ny; unit } ~
+     { :
+       `fi = local Nat 0;
+       `fiL = { :
+         ({ : fi.get >= nx; unit } ~
+          { :
+            `v00 = vid(fi.get, fj.get);
+            `v10 = vid(fi.get + 1, fj.get);
+            `v01 = vid(fi.get, fj.get + 1);
+            `v11 = vid(fi.get + 1, fj.get + 1);
+            # Tri 1: [v00, v10, v11] (right angle at v10 -> opposite diag has cot = 0)
+            faces := listAppend(faces.get, [v00, v10, v11]);
+            (`a0, `sa0) = regPerEdge(v00, v10, cotH, dx);
+            (`a1, `sa1) = regPerEdge(v10, v11, cotV, dy);
+            (`a2, `sa2) = regPerEdge(v11, v00, 0.0, diagLen);
+            for `pr in sortIntPairs([(a0, sa0), (a1, sa1), (a2, sa2)]) do
+              (`ec, `sv) = pr; d1Ci := listAppend(d1Ci.get, ec); d1Vs := listAppend(d1Vs.get, sv)
+            od;
+            d1Rp := listAppend(d1Rp.get, d1Ci.get.length);
+
+            # Tri 2: [v00, v11, v01] (right angle at v01 -> opposite diag has cot = 0)
+            faces := listAppend(faces.get, [v00, v11, v01]);
+            (`b0, `sb0) = regPerEdge(v00, v11, 0.0, diagLen);
+            (`b1, `sb1) = regPerEdge(v11, v01, cotH, dx);
+            (`b2, `sb2) = regPerEdge(v01, v00, cotV, dy);
+            for `pr in sortIntPairs([(b0, sb0), (b1, sb1), (b2, sb2)]) do
+              (`ec, `sv) = pr; d1Ci := listAppend(d1Ci.get, ec); d1Vs := listAppend(d1Vs.get, sv)
+            od;
+            d1Rp := listAppend(d1Rp.get, d1Ci.get.length);
+            fi +:= 1; fiL()
+          })(unit)
+       };
+       fiL();
+       fj +:= 1; fjL()
+     })(unit)
+  };
+  fjL();
+
+  `eL = edgeList.get; `nE = eL.length; `nF = faces.get.length;
+  `d0Rp = local List(Nat) [0]; `d0Ci = local List(Nat) []; `d0Vs = local List(Float64) [];
+  `star1 = local(Any, f64New(nE, 0.0));
+  `edgeLens = local(Any, f64New(nE, 0.0));
+  `bEdges = local List(Bool) [];
+  `ei = local Nat 0;
+  `eL2 = { :
+    ({ : ei.get >= nE; unit } ~
+     { :
+       `ed = eL.at(ei.get);
+       d0Ci := listAppend(listAppend(d0Ci.get, ed.at(0)), ed.at(1));
+       d0Vs := listAppend(listAppend(d0Vs.get, 0.0 - 1.0), 1.0);
+       d0Rp := listAppend(d0Rp.get, d0Ci.get.length);
+       star1 := f64Set(star1.get, ei.get, edgeCot.get.get(ei.get));
+       edgeLens := f64Set(edgeLens.get, ei.get, edgeLenMap.get.get(ei.get));
+       bEdges := listAppend(bEdges.get, Bool.false);
+       ei +:= 1; eL2()
+     })(unit)
+  };
+  eL2();
+
+  `bVerts = local List(Bool) [];
+  `vi = local Nat 0;
+  `vL2 = { : ({ : vi.get >= nV; unit } ~ { : bVerts := listAppend(bVerts.get, Bool.false); vi +:= 1; vL2() })(unit) };
+  vL2();
+
+  @<MeshVal :
+    name = "Torus2D(" + toString(nx) + "x" + toString(ny) + ")";
+    embedDim = 2;
+    vertices = verts.get;
+    edges = eL;
+    faces = faces.get;
+    d0 = @<SparseCSR : rows = nE; cols = nV; rowPtr = d0Rp.get; colIdx = d0Ci.get; vals = f64FromList(d0Vs.get);>;
+    d1 = @<SparseCSR : rows = nF; cols = nE; rowPtr = d1Rp.get; colIdx = d1Ci.get; vals = f64FromList(d1Vs.get);>;
+    boundaryVerts = bVerts.get;
+    boundaryEdges = bEdges.get;
+    star0 = f64New(nV, dx × dy);
+    star1 = star1.get;
+    star2 = f64New(nF, floatDiv(1.0, triArea));
+    faceAreas = f64New(nF, triArea);
+    edgeLengths = edgeLens.get;
+  >
+};
+
+# 2C. Closed 2-Sphere S^2 Mesh via Subdivided Icosahedron (chi = 2, beta = [1, 0, 1]!)
+`normToRadius = { List(Float64)`p * Float64`R ~>> List(Float64) :
+  `n = mathSqrt(vec3Dot(p, p));
+  `s = floatDiv(R, n);
+  [p.at(0) × s, p.at(1) × s, p.at(2) × s]
+};
+
+`icosphereMesh = { Any`radVal * Nat`subdivs ~>> MeshVal :
+  `R = cfToFloat(radVal);
+  `phi = 0.5 × (1.0 + mathSqrt(5.0));
+  `baseVerts = [
+    normToRadius([0.0 - 1.0, phi, 0.0], R),
+    normToRadius([1.0, phi, 0.0], R),
+    normToRadius([0.0 - 1.0, 0.0 - phi, 0.0], R),
+    normToRadius([1.0, 0.0 - phi, 0.0], R),
+    normToRadius([0.0, 0.0 - 1.0, phi], R),
+    normToRadius([0.0, 1.0, phi], R),
+    normToRadius([0.0, 0.0 - 1.0, 0.0 - phi], R),
+    normToRadius([0.0, 1.0, 0.0 - phi], R),
+    normToRadius([phi, 0.0, 0.0 - 1.0], R),
+    normToRadius([phi, 0.0, 1.0], R),
+    normToRadius([0.0 - phi, 0.0, 0.0 - 1.0], R),
+    normToRadius([0.0 - phi, 0.0, 1.0], R)
+  ];
+  `baseFaces = [
+    [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+    [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+    [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+    [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]
+  ];
+  `curV = local(List(List(Float64)), baseVerts);
+  `curF = local(List(List(Nat)), baseFaces);
+  `s = local Nat 0;
+  `sL = { :
+    ({ : s.get >= subdivs; unit } ~
+     { :
+       `midCache = local(Map(String, Nat), emptyMap);
+       `getMid = { Nat`u * Nat`v ~>> Nat :
+         `ky = edgeKey(u, v);
+         ({ : midCache.get.has(ky) = Bool.true; midCache.get.get(ky) } ~
+          { :
+            `pu = curV.get.at(u); `pv = curV.get.at(v);
+            `mp = normToRadius([0.5 × (pu.at(0) + pv.at(0)), 0.5 × (pu.at(1) + pv.at(1)), 0.5 × (pu.at(2) + pv.at(2))], R);
+            `nid = curV.get.length;
+            curV := listAppend(curV.get, mp);
+            midCache := midCache.get.put(ky, nid);
+            nid
+          })(unit)
+       };
+       `nextF = local List(List(Nat)) [];
+       for `tri in curF.get do
+         `a = tri.at(0); `b = tri.at(1); `c = tri.at(2);
+         `ab = getMid(a, b); `bc = getMid(b, c); `ca = getMid(c, a);
+         nextF := listAppend(nextF.get, [a, ab, ca]);
+         nextF := listAppend(nextF.get, [b, bc, ab]);
+         nextF := listAppend(nextF.get, [c, ca, bc]);
+         nextF := listAppend(nextF.get, [ab, bc, ca])
+       od;
+       curF := nextF.get;
+       s +:= 1; sL()
+     })(unit)
+  };
+  sL();
+  makeTriMesh("Icosphere(sub=" + toString(subdivs) + ")", curV.get, curF.get)
+};
+
+# 2D. 2D Annulus Mesh (planar ring r in [rIn, rOut] — topological hole: chi = 0, beta = [1, 1, 0]!)
+`annulusMesh = { Nat`nr * Nat`nt * Any`rInVal * Any`rOutVal ~>> MeshVal :
+  nr >= 1; nt >= 4;
+  `rIn = cfToFloat(rInVal); `rOut = cfToFloat(rOutVal);
+  `dr = floatDiv(rOut - rIn, intToFloat(nr));
+  `dth = floatDiv(2.0 × 3.14159265358979323846, intToFloat(nt));
+  `verts = local List(Any) [];
+  `ir = local Nat 0;
+  `rL = { :
+    ({ : ir.get > nr; unit } ~
+     { :
+       `rad = rIn + intToFloat(ir.get) × dr;
+       `it = local Nat 0;
+       `tL = { :
+         ({ : it.get >= nt; unit } ~
+          { :
+            `th = intToFloat(it.get) × dth;
+            verts := listAppend(verts.get, [rad × mathCos(th), rad × mathSin(th)]);
+            it +:= 1; tL()
+          })(unit)
+       };
+       tL();
+       ir +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  `faces = local List(Any) [];
+  `fr = local Nat 0;
+  `frL = { :
+    ({ : fr.get >= nr; unit } ~
+     { :
+       `ft = local Nat 0;
+       `ftL = { :
+         ({ : ft.get >= nt; unit } ~
+          { :
+            `ftNext = intMod(ft.get + 1, nt);
+            `v00 = fr.get × nt + ft.get;
+            `v01 = fr.get × nt + ftNext;
+            `v10 = (fr.get + 1) × nt + ft.get;
+            `v11 = (fr.get + 1) × nt + ftNext;
+            faces := listAppend(faces.get, [v00, v10, v11]);
+            faces := listAppend(faces.get, [v00, v11, v01]);
+            ft +:= 1; ftL()
+          })(unit)
+       };
+       ftL();
+       fr +:= 1; frL()
+     })(unit)
+  };
+  frL();
+  makeTriMesh("Annulus(" + toString(nr) + "x" + toString(nt) + ")", verts.get, faces.get)
+};
+
+# =========================================================================
+# 3. Discrete Exterior Calculus (DEC) Operators, Hodge Laplacians & Topology
+# =========================================================================
+
+`eulerChar = { MeshVal`m =>> Int :
+  m.vertices.length - m.edges.length + m.faces.length
+};
+
+`decD0 = { MeshVal`m * TensorVal`f ~>> TensorVal : spmv(m.d0, f) };
+`decD1 = { MeshVal`m * TensorVal`alpha ~>> TensorVal : spmv(m.d1, alpha) };
+
+`diagScaleVec = { Any`diagArr * TensorVal`x * Bool`invert ~>> TensorVal :
+  `dx = asF64Arr(x.data);
+  `n = dx.length;
+  `out = local(Any, f64New(n, 0.0));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `d = f64Get(diagArr, i.get);
+       `v = ({ : invert = Bool.true; ({ : mathAbs(d) > 0.000000000000001; floatDiv(f64Get(dx, i.get), d) } ~ { : 0.0 })(unit) } ~
+             { : d × f64Get(dx, i.get) })(unit);
+       out := f64Set(out.get, i.get, v);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  @<TensorVal : shape = [n]; variance = x.variance; data = out.get;>
+};
+
+`decStar0 = { MeshVal`m * TensorVal`f ~>> TensorVal : diagScaleVec(m.star0, f, Bool.false) };
+`decStar1 = { MeshVal`m * TensorVal`a ~>> TensorVal : diagScaleVec(m.star1, a, Bool.false) };
+`decStar2 = { MeshVal`m * TensorVal`b ~>> TensorVal : diagScaleVec(m.star2, b, Bool.false) };
+`decInvStar0 = { MeshVal`m * TensorVal`f ~>> TensorVal : diagScaleVec(m.star0, f, Bool.true) };
+`decInvStar1 = { MeshVal`m * TensorVal`a ~>> TensorVal : diagScaleVec(m.star1, a, Bool.true) };
+`decInvStar2 = { MeshVal`m * TensorVal`b ~>> TensorVal : diagScaleVec(m.star2, b, Bool.true) };
+
+# Codifferentials: delta_1 = star0^{-1} d0^T star1  (1-form -> 0-form, negative divergence)
+#                  delta_2 = star1^{-1} d1^T star2  (2-form -> 1-form, dual curl)
+`decCodiff1 = { MeshVal`m * TensorVal`alpha ~>> TensorVal :
+  `s1a = decStar1(m, alpha);
+  `dt = spmv(sparseTranspose(m.d0), s1a);
+  decInvStar0(m, dt)
+};
+
+`decCodiff2 = { MeshVal`m * TensorVal`beta ~>> TensorVal :
+  `s2b = decStar2(m, beta);
+  `dt = spmv(sparseTranspose(m.d1), s2b);
+  decInvStar1(m, dt)
+};
+
+# Symmetric positive-semidefinite cotangent stiffness matrix L0 = d0^T * star1 * d0 (V x V SparseCSR)
+`decLaplacian0 = { MeshVal`m ~>> SparseCSR :
+  sparseAtDiagA(m.d0, m.star1)
+};
+
+# Symmetric positive-semidefinite 2-form Hodge Laplacian L2 = d1 * star1^{-1} * d1^T (or topological d1 * d1^T)
+# For exact topological Betti numbers (works even when cotangent star1 has 0 on right-triangle diagonals!):
+#   Combinatorial Hodge Laplacians:
+#     Delta_0^comb = d0^T d0         (ker = H^0, dim = beta_0)
+#     Delta_1^comb = d0 d0^T + d1^T d1 (ker = H^1, dim = beta_1)
+#     Delta_2^comb = d1 d1^T         (ker = H^2, dim = beta_2)
+`meshBettiNumbers = { MeshVal`m ~>> List(Nat) :
+  `nV = m.vertices.length; `nE = m.edges.length; `nF = m.faces.length;
+  `onesV = f64New(nV, 1.0);
+  `onesE = f64New(nE, 1.0);
+  `onesF = f64New(nF, 1.0);
+
+  `countZeroEigs = { TensorVal`matS ~>> Nat :
+    (`evals, `evecs) = eigSym(matS);
+    `cnt = local Nat 0;
+    `i = local Nat 0;
+    `loop = { :
+      ({ : i.get >= evals.data.length; unit } ~
+       { : ({ : mathAbs(f64Get(asF64Arr(evals.data), i.get)) < 0.000001; cnt +:= 1 } ~ { : unit })(unit); i +:= 1; loop() })(unit)
+    };
+    loop();
+    cnt.get
+  };
+
+  `L0 = sparseToDense(sparseAtDiagA(m.d0, onesE));
+  `d0T = sparseTranspose(m.d0);
+  `L1a = sparseToDense(sparseAtDiagA(d0T, onesV));
+  `L1b = sparseToDense(sparseAtDiagA(m.d1, onesF));
+  `L1 = tensorAddSub(L1a, L1b, Bool.false);
+  `d1T = sparseTranspose(m.d1);
+  `L2 = sparseToDense(sparseAtDiagA(d1T, onesE));
+
+  [countZeroEigs(L0), countZeroEigs(L1), countZeroEigs(L2)]
+};
+
+# Exact Discrete Hodge-Helmholtz Decomposition on ANY Mesh (with positive inner product on 1-forms):
+#   Splits any 1-form omega into:
+#     omega = exact (d0 phi) + coexact (d1^T psi) + harmonic (h)
+#   mutually orthogonal under the Euclidean/combinatorial 1-form inner product,
+#   and for positive star1 (or regular meshes), also yields the metric-weighted version!
+`decHodgeDecompose = { MeshVal`m * TensorVal`omega ~>> Any :
+  `nV = m.vertices.length; `nE = m.edges.length; `nF = m.faces.length;
+  `onesE = f64New(nE, 1.0);
+  `d0T = sparseTranspose(m.d0);
+  `d1T = sparseTranspose(m.d1);
+
+  # 1. Exact component: solve (d0^T d0) phi = d0^T omega (pinning phi[0] = 0 via tiny Tikhonov or gauge pin)
+  `rhsPhi = spmv(d0T, omega);
+  `L0 = sparseAtDiagA(m.d0, onesE);
+  `opPhi = { TensorVal`x ~>> TensorVal :
+    `y = spmv(L0, x);
+    `dy = asF64Arr(y.data);
+    `dx = asF64Arr(x.data);
+    # Project out constant mode: add mean(x) to every entry so ker(L0) is nonsingular on connected mesh!
+    `meanX = floatDiv(f64Sum(f64ToList(dx)), intToFloat(nV));
+    `out = local(Any, f64New(nV, 0.0));
+    `i = local Nat 0;
+    `iL = { : ({ : i.get >= nV; unit } ~ { : out := f64Set(out.get, i.get, f64Get(dy, i.get) + meanX); i +:= 1; iL() })(unit) };
+    iL();
+    @<TensorVal : shape = [nV]; variance = ["up"]; data = out.get;>
+  };
+  `phi = cgSolve(opPhi, rhsPhi, 0.000000000001, 2000);
+  `exactPart = spmv(m.d0, phi);
+
+  # 2. Co-exact component: solve (d1 d1^T) psi = d1 omega
+  #    On closed surfaces (no boundary edges), ker(d1^T) = constants so pin mean;
+  #    on open meshes with boundary, d1 d1^T is already strictly SPD!
+  `hasBnd = local(Bool, Bool.false);
+  for `be in m.boundaryEdges do ({ : be = Bool.true; hasBnd := Bool.true } ~ { : unit })(unit) od;
+  `rhsPsi = spmv(m.d1, omega);
+  `L2 = sparseAtDiagA(d1T, onesE);
+  `opPsi = ({ : hasBnd.get = Bool.true; L2 } ~
+            { :
+              { TensorVal`x ~>> TensorVal :
+                `y = spmv(L2, x);
+                `dy = asF64Arr(y.data);
+                `dx = asF64Arr(x.data);
+                `meanX = floatDiv(f64Sum(f64ToList(dx)), intToFloat(nF));
+                `out = local(Any, f64New(nF, 0.0));
+                `i = local Nat 0;
+                `iL = { : ({ : i.get >= nF; unit } ~ { : out := f64Set(out.get, i.get, f64Get(dy, i.get) + meanX); i +:= 1; iL() })(unit) };
+                iL();
+                @<TensorVal : shape = [nF]; variance = ["up"]; data = out.get;>
+              }
+            })(unit);
+  `psi = cgSolve(opPsi, rhsPsi, 0.000000000001, 2000);
+  `coexactPart = spmv(d1T, psi);
+
+  # 3. Harmonic component: h = omega - d0(phi) - d1^T(psi)  (satisfies d1(h) == 0 AND d0^T(h) == 0!)
+  `harmonicPart = tensorAddSub(tensorAddSub(omega, exactPart, Bool.true), coexactPart, Bool.true);
+
+  @< :
+    `phi = phi;
+    `psi = psi;
+    `exact = exactPart;
+    `coexact = coexactPart;
+    `harmonic = harmonicPart;
+  >
+};
+
+%^export all

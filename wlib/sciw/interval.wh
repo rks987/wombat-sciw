@@ -1,0 +1,203 @@
+# wlib/sciw/interval.wh -- Rigorous Outward-Rounded Interval Arithmetic
+# Pure Wombat4 IEEE-754 outward-rounded intervals using `mathNextDown` / `mathNextUp`.
+# Guarantees true mathematical enclosure `x ∈ [lo, hi]` across `+`, `-`, `*`, `/`, `^`,
+# `sqrt`, `exp`, `log`, `sin`, `cos`, `abs`, and composes directly with `QuantityVal`.
+
+%^package wombat.sciw.interval
+
+%^import wombat.std.string
+%^import wombat.std.math
+%^import wombat.sciw.rat
+
+`IntervalVal = < :
+  `lo : Float64;
+  `hi : Float64;
+>;
+
+`isIntervalVal = { Any`x =>> Bool : valTag(x) == "struct:IntervalVal" };
+
+`ivMake = { Any`a * Any`b ~>> IntervalVal :
+  `fa = cfToFloat(a);
+  `fb = cfToFloat(b);
+  fa <= fb;
+  @<IntervalVal : lo = fa; hi = fb;>
+};
+
+`ivPoint = { Any`x ~>> IntervalVal :
+  `fx = cfToFloat(x);
+  @<IntervalVal : lo = fx; hi = fx;>
+};
+
+`asInterval = { Any`x ~>> IntervalVal :
+  ({ : isIntervalVal(x) = Bool.true; x } ~
+   { : ivPoint(x) })(unit)
+};
+
+`ivMid = { IntervalVal`iv ~>> Float64 :
+  0.5 × (iv.lo + iv.hi)
+};
+
+`ivRad = { IntervalVal`iv ~>> Float64 :
+  0.5 × (iv.hi - iv.lo)
+};
+
+`ivWidth = { IntervalVal`iv ~>> Float64 :
+  iv.hi - iv.lo
+};
+
+`ivContains = { IntervalVal`iv * Any`x ~>> Bool :
+  `fx = cfToFloat(x);
+  ({ : iv.lo <= fx; fx <= iv.hi; Bool.true } ~ { : Bool.false })(unit)
+};
+
+`ivSubset = { IntervalVal`a * IntervalVal`b =>> Bool :
+  ({ : b.lo <= a.lo; a.hi <= b.hi; Bool.true } ~ { : Bool.false })(unit)
+};
+
+`ivHull = { IntervalVal`a * IntervalVal`b =>> IntervalVal :
+  `lo = ({ : a.lo <= b.lo; a.lo } ~ { : b.lo })(unit);
+  `hi = ({ : a.hi >= b.hi; a.hi } ~ { : b.hi })(unit);
+  @<IntervalVal : lo = lo; hi = hi;>
+};
+
+`ivInter = { IntervalVal`a * IntervalVal`b ~>> IntervalVal :
+  `lo = ({ : a.lo >= b.lo; a.lo } ~ { : b.lo })(unit);
+  `hi = ({ : a.hi <= b.hi; a.hi } ~ { : b.hi })(unit);
+  lo <= hi;
+  @<IntervalVal : lo = lo; hi = hi;>
+};
+
+`ivNeg = { IntervalVal`a =>> IntervalVal :
+  @<IntervalVal : lo = 0.0 - a.hi; hi = 0.0 - a.lo;>
+};
+
+`ivAdd = { IntervalVal`a * IntervalVal`b ~>> IntervalVal :
+  @<IntervalVal :
+    lo = mathNextDown(a.lo + b.lo);
+    hi = mathNextUp(a.hi + b.hi);
+  >
+};
+
+`ivSub = { IntervalVal`a * IntervalVal`b ~>> IntervalVal :
+  @<IntervalVal :
+    lo = mathNextDown(a.lo - b.hi);
+    hi = mathNextUp(a.hi - b.lo);
+  >
+};
+
+`fmin4 = { Float64`a * Float64`b * Float64`c * Float64`d =>> Float64 :
+  `m1 = ({ : a <= b; a } ~ { : b })(unit);
+  `m2 = ({ : c <= d; c } ~ { : d })(unit);
+  ({ : m1 <= m2; m1 } ~ { : m2 })(unit)
+};
+
+`fmax4 = { Float64`a * Float64`b * Float64`c * Float64`d =>> Float64 :
+  `m1 = ({ : a >= b; a } ~ { : b })(unit);
+  `m2 = ({ : c >= d; c } ~ { : d })(unit);
+  ({ : m1 >= m2; m1 } ~ { : m2 })(unit)
+};
+
+`ivMul = { IntervalVal`a * IntervalVal`b ~>> IntervalVal :
+  `p1 = a.lo × b.lo;
+  `p2 = a.lo × b.hi;
+  `p3 = a.hi × b.lo;
+  `p4 = a.hi × b.hi;
+  @<IntervalVal :
+    lo = mathNextDown(fmin4(p1, p2, p3, p4));
+    hi = mathNextUp(fmax4(p1, p2, p3, p4));
+  >
+};
+
+`ivDiv = { IntervalVal`a * IntervalVal`b ~>> IntervalVal :
+  # Fails cleanly if 0 ∈ [b.lo, b.hi]
+  ({ : b.lo > 0.0; Bool.true } ~ { : b.hi < 0.0; Bool.true } ~ { : Bool.false })(unit) = Bool.true;
+  `rLo = mathNextDown(floatDiv(1.0, b.hi));
+  `rHi = mathNextUp(floatDiv(1.0, b.lo));
+  ivMul(a, @<IntervalVal : lo = rLo; hi = rHi;>)
+};
+
+`ivAbs = { IntervalVal`a ~>> IntervalVal :
+  ({ : a.lo >= 0.0; a } ~
+   { : a.hi <= 0.0; ivNeg(a) } ~
+   { :
+     `m1 = 0.0 - a.lo;
+     `mx = ({ : m1 >= a.hi; m1 } ~ { : a.hi })(unit);
+     @<IntervalVal : lo = 0.0; hi = mx;>
+   })(unit)
+};
+
+`ivSqrt = { IntervalVal`a ~>> IntervalVal :
+  a.lo >= 0.0;
+  @<IntervalVal :
+    lo = ({ : a.lo = 0.0; 0.0 } ~ { : mathNextDown(mathSqrt(a.lo)) })(unit);
+    hi = mathNextUp(mathSqrt(a.hi));
+  >
+};
+
+`ivExp = { IntervalVal`a ~>> IntervalVal :
+  @<IntervalVal :
+    lo = mathNextDown(mathExp(a.lo));
+    hi = mathNextUp(mathExp(a.hi));
+  >
+};
+
+`ivLog = { IntervalVal`a ~>> IntervalVal :
+  a.lo > 0.0;
+  @<IntervalVal :
+    lo = mathNextDown(mathLog(a.lo));
+    hi = mathNextUp(mathLog(a.hi));
+  >
+};
+
+`ivPowInt = { IntervalVal`a * Int`k ~>> IntervalVal :
+  ({ : k = 0; @<IntervalVal : lo = 1.0; hi = 1.0;> } ~
+   { : k < 0; ivDiv(@<IntervalVal : lo = 1.0; hi = 1.0;>, ivPowInt(a, 0 - k)) } ~
+   { : k = 1; a } ~
+   { : bitAnd(k, 1) = 0;
+     # Tight even power enclosure (avoids dependency over-estimation when 0 ∈ a)
+     `ab = ivAbs(a);
+     `pLo = ({ : ab.lo = 0.0; 0.0 } ~ { : mathNextDown(mathPow(ab.lo, intToFloat(k))) })(unit);
+     `pHi = mathNextUp(mathPow(ab.hi, intToFloat(k)));
+     @<IntervalVal : lo = pLo; hi = pHi;>
+   } ~
+   { :
+     # Odd power is strictly monotone!
+     `pLo = mathNextDown(mathPow(a.lo, intToFloat(k)));
+     `pHi = mathNextUp(mathPow(a.hi, intToFloat(k)));
+     @<IntervalVal : lo = pLo; hi = pHi;>
+   })(unit)
+};
+
+`ivSin = { IntervalVal`a ~>> IntervalVal :
+  `twoPi = 6.28318530717958647692;
+  ({ : a.hi - a.lo >= twoPi; @<IntervalVal : lo = 0.0 - 1.0; hi = 1.0;> } ~
+   { :
+     `s1 = mathSin(a.lo);
+     `s2 = mathSin(a.hi);
+     `lo0 = ({ : s1 <= s2; s1 } ~ { : s2 })(unit);
+     `hi0 = ({ : s1 >= s2; s1 } ~ { : s2 })(unit);
+     # Check if pi/2 + 2*pi*m or 3*pi/2 + 2*pi*m falls in [a.lo, a.hi]
+     `piHalf = 1.57079632679489661923;
+     `kMax = mathFloor(floatDiv(a.hi - piHalf, twoPi));
+     `hitMax = ({ : piHalf + intToFloat(kMax) × twoPi >= a.lo; Bool.true } ~ { : Bool.false })(unit);
+     `kMin = mathFloor(floatDiv(a.hi + piHalf, twoPi));
+     `hitMin = ({ : (0.0 - piHalf) + intToFloat(kMin) × twoPi >= a.lo; Bool.true } ~ { : Bool.false })(unit);
+     `lo1 = ({ : hitMin = Bool.true; 0.0 - 1.0 } ~ { : mathNextDown(lo0) })(unit);
+     `hi1 = ({ : hitMax = Bool.true; 1.0 } ~ { : mathNextUp(hi0) })(unit);
+     @<IntervalVal :
+       lo = ({ : lo1 < 0.0 - 1.0; 0.0 - 1.0 } ~ { : lo1 })(unit);
+       hi = ({ : hi1 > 1.0; 1.0 } ~ { : hi1 })(unit);
+     >
+   })(unit)
+};
+
+`ivCos = { IntervalVal`a ~>> IntervalVal :
+  `piHalf = 1.57079632679489661923;
+  ivSin(@<IntervalVal : lo = mathNextDown(a.lo + piHalf); hi = mathNextUp(a.hi + piHalf);>)
+};
+
+`ivToLatex = { IntervalVal`iv ~>> String :
+  "[" + floatFormat(iv.lo) + ",\\, " + floatFormat(iv.hi) + "]"
+};
+
+%^export all

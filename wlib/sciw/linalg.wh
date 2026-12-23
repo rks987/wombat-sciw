@@ -1,39 +1,61 @@
-# wlib/sciw/linalg.wh -- Vectors, Matrices & Variance-Tracked Rank-(p,q) Tensors
-# Pure Wombat4 implementation matching `docs/sciw.typ` and `src/wops.py`.
+# wlib/sciw/linalg.wh -- Vectors, Matrices, Variance-Tracked Tensors,
+#                        Unboxed C99 Dense Decompositions (LU/Cholesky/QR/SVD/EigSym),
+#                        Einstein Summation (`einsum`), Sparse CSR & Krylov Solvers
+#
+# Backed by unboxed contiguous `Float64Array` (`W_F64ARR`) C99 kernels for zero-boxing
+# dense numerical performance while preserving full `.at(i)`, `.length`, and `for`-loop
+# compatibility with existing Wombat4 code!
 
 %^package wombat.sciw.linalg
 
 %^import wombat.std.string
 %^import wombat.std.list
+%^import wombat.std.map
 %^import wombat.std.math
 %^import wombat.sciw.rat
 
 `TensorVal = < :
   `shape : List(Nat);
   `variance : List(String);   # "up" | "down" per axis
-  `data : List(Float64);      # row-major flat storage
+  `data : Any;                 # unboxed contiguous Float64Array (supports .at, .length, for)
 >;
 
-`isTensorVal = { Any`x =>> Bool :
-  valTag(x) == "struct:TensorVal"
-};
+`SparseCSR = < :
+  `rows : Nat;
+  `cols : Nat;
+  `rowPtr : List(Nat);
+  `colIdx : List(Nat);
+  `vals : Any;                 # Float64Array of nonzero values
+>;
+
+`isTensorVal = { Any`x =>> Bool : valTag(x) == "struct:TensorVal" };
+`isSparseCSR = { Any`x =>> Bool : valTag(x) == "struct:SparseCSR" };
 
 `asFloatVal = { Any`x ~>> Float64 :
   cfToFloat(x)
 };
 
+`asF64Arr = { Any`x ~>> Any :
+  ({ : valTag(x) = "f64arr"; x } ~
+   { : f64FromList(x) })(unit)
+};
+
+`listToF64Arr = { List(Any)`xs ~>> Any :
+  `fs = local List(Float64) [];
+  for `x in xs do fs := listAppend(fs.get, asFloatVal(x)) od;
+  f64FromList(fs.get)
+};
+
 # --- Constructors ---
 
 `vec = { List(Any)`xs ~>> TensorVal :
-  `fs = local List(Float64) [];
-  for `x in xs do fs := listAppend(fs.get, asFloatVal(x)) od;
-  @<TensorVal : shape = [fs.get.length]; variance = ["up"]; data = fs.get;>
+  `arr = listToF64Arr(xs);
+  @<TensorVal : shape = [arr.length]; variance = ["up"]; data = arr;>
 };
 
 `covec = { List(Any)`xs ~>> TensorVal :
-  `fs = local List(Float64) [];
-  for `x in xs do fs := listAppend(fs.get, asFloatVal(x)) od;
-  @<TensorVal : shape = [fs.get.length]; variance = ["down"]; data = fs.get;>
+  `arr = listToF64Arr(xs);
+  @<TensorVal : shape = [arr.length]; variance = ["down"]; data = arr;>
 };
 
 `mat = { List(Any)`rows ~>> TensorVal :
@@ -45,29 +67,18 @@
     row.length = ncols;
     for `x in row do fs := listAppend(fs.get, asFloatVal(x)) od
   od;
-  @<TensorVal : shape = [nrows, ncols]; variance = ["up", "down"]; data = fs.get;>
+  @<TensorVal : shape = [nrows, ncols]; variance = ["up", "down"]; data = f64FromList(fs.get);>
 };
 
 `eye = { Nat`n ~>> TensorVal :
-  `fs = local List(Float64) [];
+  `arr = local(Any, f64New(n × n, 0.0));
   `i = local Nat 0;
-  `l1 = { :
+  `loop = { :
     ({ : i.get >= n; unit } ~
-     { :
-       `j = local Nat 0;
-       `l2 = { :
-         ({ : j.get >= n; unit } ~
-          { :
-            fs := listAppend(fs.get, ({ : i.get = j.get; 1.0 } ~ { : 0.0 })(unit));
-            j +:= 1; l2()
-          })(unit)
-       };
-       l2();
-       i +:= 1; l1()
-     })(unit)
+     { : arr := f64Set(arr.get, i.get × n + i.get, 1.0); i +:= 1; loop() })(unit)
   };
-  l1();
-  @<TensorVal : shape = [n, n]; variance = ["up", "down"]; data = fs.get;>
+  loop();
+  @<TensorVal : shape = [n, n]; variance = ["up", "down"]; data = arr.get;>
 };
 
 `zeros = { List(Nat)`shp ~>> TensorVal :
@@ -77,48 +88,26 @@
     tot := tot.get × d;
     vs := listAppend(vs.get, "up")
   od;
-  `fs = local List(Float64) [];
-  `k = local Nat 0;
-  `loop = { :
-    ({ : k.get >= tot.get; unit } ~ { : fs := listAppend(fs.get, 0.0); k +:= 1; loop() })(unit)
-  };
-  loop();
-  @<TensorVal : shape = shp; variance = vs.get; data = fs.get;>
+  @<TensorVal : shape = shp; variance = vs.get; data = f64New(tot.get, 0.0);>
 };
 
 `tensor = { List(Nat)`shp * List(String)`vars * List(Any)`raw ~>> TensorVal :
   shp.length = vars.length;
-  `fs = local List(Float64) [];
-  for `x in raw do fs := listAppend(fs.get, asFloatVal(x)) od;
-  @<TensorVal : shape = shp; variance = vars; data = fs.get;>
+  @<TensorVal : shape = shp; variance = vars; data = listToF64Arr(raw);>
 };
 
-# --- Elementwise & Matrix Operations ---
+# --- Elementwise & Fast Unboxed C99 Matrix Operations ---
 
 `tensorAddSub = { TensorVal`a * TensorVal`b * Bool`isSub ~>> TensorVal :
   a.shape = b.shape;
   a.variance = b.variance;
-  `n = a.data.length;
-  `out = local List(Float64) [];
-  `i = local Nat 0;
-  `loop = { :
-    ({ : i.get >= n; unit } ~
-     { :
-       `va = a.data.at(i.get);
-       `vb = b.data.at(i.get);
-       `r = ({ : isSub = Bool.true; va - vb } ~ { : va + vb })(unit);
-       out := listAppend(out.get, r);
-       i +:= 1; loop()
-     })(unit)
-  };
-  loop();
-  @<TensorVal : shape = a.shape; variance = a.variance; data = out.get;>
+  `da = asF64Arr(a.data); `db = asF64Arr(b.data);
+  `out = ({ : isSub = Bool.true; f64Sub(da, db) } ~ { : f64Add(da, db) })(unit);
+  @<TensorVal : shape = a.shape; variance = a.variance; data = out;>
 };
 
 `tensorScale = { TensorVal`a * Float64`s ~>> TensorVal :
-  `out = local List(Float64) [];
-  for `x in a.data do out := listAppend(out.get, x × s) od;
-  @<TensorVal : shape = a.shape; variance = a.variance; data = out.get;>
+  @<TensorVal : shape = a.shape; variance = a.variance; data = f64Scale(asF64Arr(a.data), s);>
 };
 
 `tensorNeg = { TensorVal`a ~>> TensorVal :
@@ -129,158 +118,90 @@
   a.shape.length = 2;
   `nr = a.shape.at(0);
   `nc = a.shape.at(1);
-  `out = local List(Float64) [];
-  `c = local Nat 0;
-  `l1 = { :
-    ({ : c.get >= nc; unit } ~
-     { :
-       `r = local Nat 0;
-       `l2 = { :
-         ({ : r.get >= nr; unit } ~
-          { :
-            out := listAppend(out.get, a.data.at(r.get × nc + c.get));
-            r +:= 1; l2()
-          })(unit)
-       };
-       l2();
-       c +:= 1; l1()
-     })(unit)
-  };
-  l1();
-  @<TensorVal : shape = [nc, nr]; variance = [a.variance.at(1), a.variance.at(0)]; data = out.get;>
+  `out = f64Transpose(asF64Arr(a.data), nr, nc);
+  # Preserve linear-map ("up", "down") variance for Euclidean matrix adjoint A^T
+  `outVar = ({ : a.variance.at(0) = "up"; a.variance.at(1) = "down"; ["up", "down"] } ~
+             { : [a.variance.at(1), a.variance.at(0)] })(unit);
+  @<TensorVal : shape = [nc, nr]; variance = outVar; data = out;>
 };
 
 `tensorTrace = { TensorVal`a ~>> Float64 :
   a.shape.length = 2;
   `n = a.shape.at(0);
   a.shape.at(1) = n;
-  `acc = local(Float64, 0.0);
+  `da = asF64Arr(a.data);
+  `diag = local List(Float64) [];
   `i = local Nat 0;
   `loop = { :
     ({ : i.get >= n; unit } ~
-     { : acc := acc.get + a.data.at(i.get × n + i.get); i +:= 1; loop() })(unit)
+     { : diag := listAppend(diag.get, f64Get(da, i.get × n + i.get)); i +:= 1; loop() })(unit)
   };
   loop();
-  acc.get
+  f64Sum(diag.get)
 };
 
 `tensorMatMul = { TensorVal`a * TensorVal`b ~>> Any :
   `ra = a.shape.length;
   `rb = b.shape.length;
+  `da = asF64Arr(a.data);
+  `db = asF64Arr(b.data);
   ({ : ra = 2; rb = 2;
      `m = a.shape.at(0); `k = a.shape.at(1); `n = b.shape.at(1);
      b.shape.at(0) = k;
-     `out = local List(Float64) [];
-     `i = local Nat 0;
-     `li = { :
-       ({ : i.get >= m; unit } ~
-        { :
-          `j = local Nat 0;
-          `lj = { :
-            ({ : j.get >= n; unit } ~
-             { :
-               `s = local(Float64, 0.0);
-               `t = local Nat 0;
-               `lt = { :
-                 ({ : t.get >= k; unit } ~
-                  { :
-                    s := s.get + a.data.at(i.get × k + t.get) × b.data.at(t.get × n + j.get);
-                    t +:= 1; lt()
-                  })(unit)
-               };
-               lt();
-               out := listAppend(out.get, s.get);
-               j +:= 1; lj()
-             })(unit)
-          };
-          lj();
-          i +:= 1; li()
-        })(unit)
-     };
-     li();
-     @<TensorVal : shape = [m, n]; variance = [a.variance.at(0), b.variance.at(1)]; data = out.get;>
+     `out = f64Gemm((da, db, m, k, n));
+     @<TensorVal : shape = [m, n]; variance = [a.variance.at(0), b.variance.at(1)]; data = out;>
    } ~
    { : ra = 2; rb = 1;
      `m = a.shape.at(0); `k = a.shape.at(1);
      b.shape.at(0) = k;
-     `out = local List(Float64) [];
-     `i = local Nat 0;
-     `li = { :
-       ({ : i.get >= m; unit } ~
-        { :
-          `s = local(Float64, 0.0);
-          `t = local Nat 0;
-          `lt = { :
-            ({ : t.get >= k; unit } ~
-             { : s := s.get + a.data.at(i.get × k + t.get) × b.data.at(t.get); t +:= 1; lt() })(unit)
-          };
-          lt();
-          out := listAppend(out.get, s.get);
-          i +:= 1; li()
-        })(unit)
-     };
-     li();
-     @<TensorVal : shape = [m]; variance = [a.variance.at(0)]; data = out.get;>
+     `out = f64Gemv((da, db, m, k));
+     @<TensorVal : shape = [m]; variance = [a.variance.at(0)]; data = out;>
    } ~
    { : ra = 1; rb = 2;
      `k = a.shape.at(0); `n = b.shape.at(1);
      b.shape.at(0) = k;
-     `out = local List(Float64) [];
-     `j = local Nat 0;
-     `lj = { :
-       ({ : j.get >= n; unit } ~
-        { :
-          `s = local(Float64, 0.0);
-          `t = local Nat 0;
-          `lt = { :
-            ({ : t.get >= k; unit } ~
-             { : s := s.get + a.data.at(t.get) × b.data.at(t.get × n + j.get); t +:= 1; lt() })(unit)
-          };
-          lt();
-          out := listAppend(out.get, s.get);
-          j +:= 1; lj()
-        })(unit)
-     };
-     lj();
-     @<TensorVal : shape = [n]; variance = [b.variance.at(1)]; data = out.get;>
+     `bt = f64Transpose(db, k, n);
+     `out = f64Gemv((bt, da, n, k));
+     @<TensorVal : shape = [n]; variance = [b.variance.at(1)]; data = out;>
    } ~
    { : ra = 1; rb = 1;
      a.shape.at(0) = b.shape.at(0);
-     `s = local(Float64, 0.0);
-     `i = local Nat 0;
-     `li = { :
-       ({ : i.get >= a.data.length; unit } ~
-        { : s := s.get + a.data.at(i.get) × b.data.at(i.get); i +:= 1; li() })(unit)
-     };
-     li();
-     s.get
+     f64Dot(da, db)
    } ~
    { : @⊥ })(unit)
 };
 
 `tensorDot = { TensorVal`a * TensorVal`b ~>> Float64 :
   a.shape = b.shape;
-  `s = local(Float64, 0.0);
-  `i = local Nat 0;
-  `loop = { :
-    ({ : i.get >= a.data.length; unit } ~
-     { : s := s.get + a.data.at(i.get) × b.data.at(i.get); i +:= 1; loop() })(unit)
-  };
-  loop();
-  s.get
+  f64Dot(asF64Arr(a.data), asF64Arr(b.data))
 };
 
 `tensorNorm = { TensorVal`a ~>> Float64 :
-  mathSqrt(tensorDot(a, a))
+  f64Norm(asF64Arr(a.data))
 };
 
 `tensorOuter2 = { TensorVal`a * TensorVal`b ~>> TensorVal :
-  `out = local List(Float64) [];
-  for `xa in a.data do
-    for `xb in b.data do
-      out := listAppend(out.get, xa × xb)
-    od
-  od;
+  `da = asF64Arr(a.data); `db = asF64Arr(b.data);
+  `na = da.length; `nb = db.length;
+  `out = local(Any, f64New(na × nb, 0.0));
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= na; unit } ~
+     { :
+       `xa = f64Get(da, i.get);
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= nb; unit } ~
+          { :
+            out := f64Set(out.get, i.get × nb + j.get, xa × f64Get(db, j.get));
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
   @<TensorVal :
     shape = listConcat(a.shape, b.shape);
     variance = listConcat(a.variance, b.variance);
@@ -288,166 +209,36 @@
   >
 };
 
-# --- Dense Gaussian Elimination: Solve `A x = b`, `det(A)`, `inv(A)` ---
+# --- Dense C99 Decompositions: LU Solve, Det, Inv, Cholesky, QR, SymEig, SVD ---
 
 `solveDenseFloat = { List(List(Float64))`rowsIn * List(Float64)`bIn ~>> (Bool * List(Float64)) :
   `n = bIn.length;
-  `mRef = local List(List(Float64)) [];
-  `i0 = local Nat 0;
-  `initL = { :
-    ({ : i0.get >= n; unit } ~
-     { :
-       mRef := listAppend(mRef.get, listAppend(rowsIn.at(i0.get), bIn.at(i0.get)));
-       i0 +:= 1; initL()
-     })(unit)
-  };
-  initL();
-
-  `okRef = local(Bool, Bool.true);
-  `col = local Nat 0;
-  `elimL = { :
-    ({ : col.get >= n; unit } ~
-     { : okRef.get = Bool.false; unit } ~
-     { :
-       `c = col.get;
-       `pivR = local(Nat, c);
-       `pivV = local(Float64, mathAbs(mRef.get.at(c).at(c)));
-       `r = local(Nat, c + 1);
-       `pLoop = { :
-         ({ : r.get >= n; unit } ~
-          { :
-            `av = mathAbs(mRef.get.at(r.get).at(c));
-            ({ : av > pivV.get; pivV := av; pivR := r.get } ~ { : unit })(unit);
-            r +:= 1; pLoop()
-          })(unit)
-       };
-       pLoop();
-       ({ : pivV.get < 0.00000000000001; okRef := Bool.false } ~
-        { :
-          ({ : pivR.get ≠ c;
-             `rcRow = mRef.get.at(c);
-             `rpRow = mRef.get.at(pivR.get);
-             mRef := listSetAt(listSetAt(mRef.get, c, rpRow), pivR.get, rcRow)
-           } ~ { : unit })(unit);
-          `pivRow = mRef.get.at(c);
-          `pivDiag = pivRow.at(c);
-          `rr = local(Nat, c + 1);
-          `subL = { :
-            ({ : rr.get >= n; unit } ~
-             { :
-               `curRow = mRef.get.at(rr.get);
-               `fac = floatDiv(curRow.at(c), pivDiag);
-               ({ : mathAbs(fac) > 0.0;
-                  `newRow = local List(Float64) [];
-                  `k = local Nat 0;
-                  `kL = { :
-                    ({ : k.get > n; unit } ~
-                     { :
-                       `nv = ({ : k.get < c; curRow.at(k.get) } ~ { : curRow.at(k.get) - fac × pivRow.at(k.get) })(unit);
-                       newRow := listAppend(newRow.get, nv);
-                       k +:= 1; kL()
-                     })(unit)
-                  };
-                  kL();
-                  mRef := listSetAt(mRef.get, rr.get, newRow.get)
-                } ~ { : unit })(unit);
-               rr +:= 1; subL()
-             })(unit)
-          };
-          subL()
-        })(unit);
-       col +:= 1; elimL()
-     })(unit)
-  };
-  elimL();
-
-  ({ : okRef.get = Bool.false; (Bool.false, []) } ~
-   { :
-     `xRef = local List(Float64) [];
-     `zk = local Nat 0;
-     `zL = { : ({ : zk.get >= n; unit } ~ { : xRef := listAppend(xRef.get, 0.0); zk +:= 1; zL() })(unit) };
-     zL();
-     `bi = local(Int, n - 1);
-     `backL = { :
-       ({ : bi.get < 0; unit } ~
-        { :
-          `idx = bi.get;
-          `row = mRef.get.at(idx);
-          `s = local(Float64, 0.0);
-          `j = local(Nat, idx + 1);
-          `jL = { :
-            ({ : j.get >= n; unit } ~
-             { : s := s.get + row.at(j.get) × xRef.get.at(j.get); j +:= 1; jL() })(unit)
-          };
-          jL();
-          xRef := listSetAt(xRef.get, idx, floatDiv(row.at(n) - s.get, row.at(idx)));
-          bi := bi.get - 1; backL()
-        })(unit)
-     };
-     backL();
-     (Bool.true, xRef.get)
-   })(unit)
-};
-
-`tensorToRows = { TensorVal`a ~>> List(List(Float64)) :
-  `nr = a.shape.at(0);
-  `nc = a.shape.at(1);
-  `rows = local List(List(Float64)) [];
-  `r = local Nat 0;
-  `loop = { :
-    ({ : r.get >= nr; unit } ~
-     { :
-       rows := listAppend(rows.get, listSlice(a.data, r.get × nc, (r.get + 1) × nc));
-       r +:= 1; loop()
-     })(unit)
-  };
-  loop();
-  rows.get
+  `flat = local List(Float64) [];
+  for `row in rowsIn do
+    for `x in row do flat := listAppend(flat.get, x) od
+  od;
+  (`ok, `sol) = f64LuSolve((f64FromList(flat.get), f64FromList(bIn), n, 1));
+  ({ : ok = Bool.true; (Bool.true, f64ToList(sol)) } ~ { : (Bool.false, []) })(unit)
 };
 
 `tensorLinearSolve = { TensorVal`a * TensorVal`b ~>> TensorVal :
   a.shape.length = 2;
   `n = a.shape.at(0);
   a.shape.at(1) = n;
-  `rows = tensorToRows(a);
+  `da = asF64Arr(a.data);
+  `db = asF64Arr(b.data);
   ({ : b.shape.length = 1;
      b.shape.at(0) = n;
-     (`ok, `sol) = solveDenseFloat(rows, b.data);
+     (`ok, `sol) = f64LuSolve((da, db, n, 1));
      ok = Bool.true;
      @<TensorVal : shape = [n]; variance = [b.variance.at(0)]; data = sol;>
    } ~
    { : b.shape.length = 2;
      b.shape.at(0) = n;
      `m = b.shape.at(1);
-     `cols = local List(List(Float64)) [];
-     `c = local Nat 0;
-     `cl = { :
-       ({ : c.get >= m; unit } ~
-        { :
-          `rhs = local List(Float64) [];
-          `r = local Nat 0;
-          `rl = { : ({ : r.get >= n; unit } ~ { : rhs := listAppend(rhs.get, b.data.at(r.get × m + c.get)); r +:= 1; rl() })(unit) };
-          rl();
-          (`ok, `sol) = solveDenseFloat(rows, rhs.get);
-          ok = Bool.true;
-          cols := listAppend(cols.get, sol);
-          c +:= 1; cl()
-        })(unit)
-     };
-     cl();
-     `out = local List(Float64) [];
-     `rr = local Nat 0;
-     `ol = { :
-       ({ : rr.get >= n; unit } ~
-        { :
-          `cc = local Nat 0;
-          `il = { : ({ : cc.get >= m; unit } ~ { : out := listAppend(out.get, cols.get.at(cc.get).at(rr.get)); cc +:= 1; il() })(unit) };
-          il();
-          rr +:= 1; ol()
-        })(unit)
-     };
-     ol();
-     @<TensorVal : shape = [n, m]; variance = [a.variance.at(0), b.variance.at(1)]; data = out.get;>
+     (`ok, `sol) = f64LuSolve((da, db, n, m));
+     ok = Bool.true;
+     @<TensorVal : shape = [n, m]; variance = [a.variance.at(0), b.variance.at(1)]; data = sol;>
    } ~ { : @⊥ })(unit)
 };
 
@@ -455,76 +246,55 @@
   a.shape.length = 2;
   `n = a.shape.at(0);
   a.shape.at(1) = n;
-  `mRef = local(List(List(Float64)), tensorToRows(a));
-  `sgn = local(Float64, 1.0);
-  `detAcc = local(Float64, 1.0);
-  `isZero = local(Bool, Bool.false);
-  `col = local Nat 0;
-  `loop = { :
-    ({ : col.get >= n; unit } ~
-     { : isZero.get = Bool.true; unit } ~
-     { :
-       `c = col.get;
-       `pivR = local(Nat, c);
-       `pivV = local(Float64, mathAbs(mRef.get.at(c).at(c)));
-       `r = local(Nat, c + 1);
-       `pL = { :
-         ({ : r.get >= n; unit } ~
-          { :
-            `av = mathAbs(mRef.get.at(r.get).at(c));
-            ({ : av > pivV.get; pivV := av; pivR := r.get } ~ { : unit })(unit);
-            r +:= 1; pL()
-          })(unit)
-       };
-       pL();
-       ({ : pivV.get < 0.00000000000001; isZero := Bool.true; detAcc := 0.0 } ~
-        { :
-          ({ : pivR.get ≠ c;
-             `rcRow = mRef.get.at(c);
-             `rpRow = mRef.get.at(pivR.get);
-             mRef := listSetAt(listSetAt(mRef.get, c, rpRow), pivR.get, rcRow);
-             sgn := 0.0 - sgn.get
-           } ~ { : unit })(unit);
-          `pivRow = mRef.get.at(c);
-          `pivDiag = pivRow.at(c);
-          detAcc := detAcc.get × pivDiag;
-          `rr = local(Nat, c + 1);
-          `sL = { :
-            ({ : rr.get >= n; unit } ~
-             { :
-               `curRow = mRef.get.at(rr.get);
-               `fac = floatDiv(curRow.at(c), pivDiag);
-               ({ : mathAbs(fac) > 0.0;
-                  `newRow = local List(Float64) [];
-                  `k = local Nat 0;
-                  `kL = { :
-                    ({ : k.get >= n; unit } ~
-                     { :
-                       `nv = ({ : k.get < c; curRow.at(k.get) } ~ { : curRow.at(k.get) - fac × pivRow.at(k.get) })(unit);
-                       newRow := listAppend(newRow.get, nv);
-                       k +:= 1; kL()
-                     })(unit)
-                  };
-                  kL();
-                  mRef := listSetAt(mRef.get, rr.get, newRow.get)
-                } ~ { : unit })(unit);
-               rr +:= 1; sL()
-             })(unit)
-          };
-          sL()
-        })(unit);
-       col +:= 1; loop()
-     })(unit)
-  };
-  loop();
-  sgn.get × detAcc.get
+  f64Det(asF64Arr(a.data), n)
 };
 
 `tensorInv = { TensorVal`a ~>> TensorVal :
   a.shape.length = 2;
   `n = a.shape.at(0);
   a.shape.at(1) = n;
-  tensorLinearSolve(a, eye(n))
+  `invArr = f64Inv(asF64Arr(a.data), n);
+  `flip = { String`v =>> String : ({ : v = "up"; "down" } ~ { : "up" })(unit) };
+  `outVar = ({ : a.variance.at(0) = "up"; a.variance.at(1) = "down"; ["up", "down"] } ~
+             { : [flip(a.variance.at(1)), flip(a.variance.at(0))] })(unit);
+  @<TensorVal : shape = [n, n]; variance = outVar; data = invArr;>
+};
+
+`cholesky = { TensorVal`a ~>> TensorVal :
+  a.shape.length = 2;
+  `n = a.shape.at(0);
+  a.shape.at(1) = n;
+  (`ok, `lArr) = f64Cholesky(asF64Arr(a.data), n);
+  ok = Bool.true;
+  @<TensorVal : shape = [n, n]; variance = a.variance; data = lArr;>
+};
+
+`qr = { TensorVal`a ~>> (TensorVal * TensorVal) :
+  a.shape.length = 2;
+  `m = a.shape.at(0); `n = a.shape.at(1);
+  `k = ({ : m <= n; m } ~ { : n })(unit);
+  (`qArr, `rArr) = f64Qr(asF64Arr(a.data), m, n);
+  (@<TensorVal : shape = [m, k]; variance = [a.variance.at(0), "down"]; data = qArr;>,
+   @<TensorVal : shape = [k, n]; variance = ["up", a.variance.at(1)]; data = rArr;>)
+};
+
+`eigSym = { TensorVal`a ~>> (TensorVal * TensorVal) :
+  a.shape.length = 2;
+  `n = a.shape.at(0);
+  a.shape.at(1) = n;
+  (`valsArr, `vecsArr) = f64SymEig(asF64Arr(a.data), n);
+  (@<TensorVal : shape = [n]; variance = ["up"]; data = valsArr;>,
+   @<TensorVal : shape = [n, n]; variance = ["up", "down"]; data = vecsArr;>)
+};
+
+`svd = { TensorVal`a ~>> (TensorVal * TensorVal * TensorVal) :
+  a.shape.length = 2;
+  `m = a.shape.at(0); `n = a.shape.at(1);
+  `k = ({ : m <= n; m } ~ { : n })(unit);
+  (`uArr, `sArr, `vtArr) = f64Svd(asF64Arr(a.data), m, n);
+  (@<TensorVal : shape = [m, k]; variance = [a.variance.at(0), "down"]; data = uArr;>,
+   @<TensorVal : shape = [k]; variance = ["up"]; data = sArr;>,
+   @<TensorVal : shape = [k, n]; variance = ["up", a.variance.at(1)]; data = vtArr;>)
 };
 
 # --- Symmetry & Antisymmetry Predicates ---
@@ -534,6 +304,7 @@
    { : a.shape.at(0) ≠ a.shape.at(1); Bool.false } ~
    { :
      `n = a.shape.at(0);
+     `da = asF64Arr(a.data);
      `ok = local(Bool, Bool.true);
      `i = local Nat 0;
      `li = { :
@@ -545,7 +316,7 @@
             ({ : j.get >= n; unit } ~
              { : ok.get = Bool.false; unit } ~
              { :
-               `d = mathAbs(a.data.at(i.get × n + j.get) - a.data.at(j.get × n + i.get));
+               `d = mathAbs(f64Get(da, i.get × n + j.get) - f64Get(da, j.get × n + i.get));
                ({ : d > 0.0000000001; ok := Bool.false } ~ { : unit })(unit);
                j +:= 1; lj()
              })(unit)
@@ -565,6 +336,7 @@
      ({ : a.shape.at(0) ≠ a.shape.at(1); Bool.false } ~
       { :
         `n = a.shape.at(0);
+        `da = asF64Arr(a.data);
         `ok = local(Bool, Bool.true);
         `i = local Nat 0;
         `li = { :
@@ -576,7 +348,7 @@
                ({ : j.get >= n; unit } ~
                 { : ok.get = Bool.false; unit } ~
                 { :
-                  `d = mathAbs(a.data.at(i.get × n + j.get) + a.data.at(j.get × n + i.get));
+                  `d = mathAbs(f64Get(da, i.get × n + j.get) + f64Get(da, j.get × n + i.get));
                   ({ : d > 0.0000000001; ok := Bool.false } ~ { : unit })(unit);
                   j +:= 1; lj()
                 })(unit)
@@ -589,10 +361,63 @@
         ok.get
       })(unit)
    } ~
-   { : Bool.true })(unit)
+   { :
+     # General rank-k antisymmetry check: swapping any adjacent pair negates every entry
+     `r = a.shape.length;
+     `n = a.shape.at(0);
+     `allEq = local(Bool, Bool.true);
+     for `d in a.shape do ({ : d ≠ n; allEq := Bool.false } ~ { : unit })(unit) od;
+     ({ : allEq.get = Bool.false; Bool.false } ~
+      { :
+        `da = asF64Arr(a.data);
+        `st = tensorStrides(a.shape);
+        `tot = da.length;
+        `ok = local(Bool, Bool.true);
+        `idx = local Nat 0;
+        `loop = { :
+          ({ : idx.get >= tot; unit } ~
+           { : ok.get = Bool.false; unit } ~
+           { :
+             `coords = local List(Nat) [];
+             `rem = local(Nat, idx.get);
+             `ax = local Nat 0;
+             `cL = { :
+               ({ : ax.get >= r; unit } ~
+                { :
+                  `s = st.at(ax.get);
+                  `co = (rem.get - intMod(rem.get, s)) / s;
+                  rem := intMod(rem.get, s);
+                  coords := listAppend(coords.get, co);
+                  ax +:= 1; cL()
+                })(unit)
+             };
+             cL();
+             `v0 = f64Get(da, idx.get);
+             `p = local Nat 0;
+             `pL = { :
+               ({ : p.get + 1 >= r; unit } ~
+                { : ok.get = Bool.false; unit } ~
+                { :
+                  `cA = coords.get.at(p.get);
+                  `cB = coords.get.at(p.get + 1);
+                  `swOff = idx.get - cA × st.at(p.get) - cB × st.at(p.get + 1)
+                           + cB × st.at(p.get) + cA × st.at(p.get + 1);
+                  `vSw = f64Get(da, swOff);
+                  ({ : mathAbs(v0 + vSw) > 0.0000000001; ok := Bool.false } ~ { : unit })(unit);
+                  p +:= 1; pL()
+                })(unit)
+             };
+             pL();
+             idx +:= 1; loop()
+           })(unit)
+        };
+        loop();
+        ok.get
+      })(unit)
+   })(unit)
 };
 
-# --- Index Contraction & Metric Raising/Lowering ---
+# --- Index Contraction, Metric Raising/Lowering & General Einstein Summation ---
 
 `tensorStrides = { List(Nat)`shp ~>> List(Nat) :
   `n = shp.length;
@@ -616,6 +441,7 @@
   ax1 < r; ax2 < r; ax1 ≠ ax2;
   `d = a.shape.at(ax1);
   a.shape.at(ax2) = d;
+  `da = asF64Arr(a.data);
   `lo = ({ : ax1 < ax2; ax1 } ~ { : ax2 })(unit);
   `hi = ({ : ax1 < ax2; ax2 } ~ { : ax1 })(unit);
   `aStrides = tensorStrides(a.shape);
@@ -639,7 +465,7 @@
   `outTotal = local Nat 1;
   for `sd in outShp.get do outTotal := outTotal.get × sd od;
   `outStrides = tensorStrides(outShp.get);
-  `outData = local List(Float64) [];
+  `outData = local(Any, f64New(outTotal.get, 0.0));
   `oi = local Nat 0;
   `oL = { :
     ({ : oi.get >= outTotal.get; unit } ~
@@ -664,17 +490,17 @@
          ({ : sIdx.get >= d; unit } ~
           { :
             `off = baseOff.get + sIdx.get × (aStrides.at(lo) + aStrides.at(hi));
-            acc := acc.get + a.data.at(off);
+            acc := acc.get + f64Get(da, off);
             sIdx +:= 1; sL()
           })(unit)
        };
        sL();
-       outData := listAppend(outData.get, acc.get);
+       outData := f64Set(outData.get, oi.get, acc.get);
        oi +:= 1; oL()
      })(unit)
   };
   oL();
-  ({ : outShp.get.length = 0; outData.get.at(0) } ~
+  ({ : outShp.get.length = 0; f64Get(outData.get, 0) } ~
    { : @<TensorVal : shape = outShp.get; variance = outVar.get; data = outData.get;> })(unit)
 };
 
@@ -683,10 +509,12 @@
   `d = t.shape.at(axis);
   g.shape.at(0) = d;
   g.shape.at(1) = d;
+  `dg = asF64Arr(g.data);
+  `dt = asF64Arr(t.data);
   `strides = tensorStrides(t.shape);
   `axStride = strides.at(axis);
-  `n = t.data.length;
-  `out = local List(Float64) [];
+  `n = dt.length;
+  `out = local(Any, f64New(n, 0.0));
   `i = local Nat 0;
   `loop = { :
     ({ : i.get >= n; unit } ~
@@ -698,12 +526,12 @@
        `jL = { :
          ({ : j.get >= d; unit } ~
           { :
-            acc := acc.get + g.data.at(coord × d + j.get) × t.data.at(base + j.get × axStride);
+            acc := acc.get + f64Get(dg, coord × d + j.get) × f64Get(dt, base + j.get × axStride);
             j +:= 1; jL()
           })(unit)
        };
        jL();
-       out := listAppend(out.get, acc.get);
+       out := f64Set(out.get, i.get, acc.get);
        i +:= 1; loop()
      })(unit)
   };
@@ -717,6 +545,363 @@
 
 `lowerIdx = { TensorVal`g * TensorVal`t * Nat`axis ~>> TensorVal :
   tensorRaiseLower(g, t, axis, "down")
+};
+
+# General Einstein summation: `einsum("ij,jk->ik", A, B)`, `einsum("ii->", A)`, `einsum("ij->ji", A)`
+`einsum = { Any`args ~>> Any :
+  `xs = tupleToList(args);
+  xs.length >= 2;
+  `spec = strReplace(xs.at(0), " ", "");
+  `tensors = listSlice(xs, 1, xs.length);
+  `arrowPos = indexOf(spec, "->");
+  `lhsStr = ({ : arrowPos >= 0; strSlice(spec, 0, arrowPos) } ~ { : spec })(unit);
+  `inSpecs = strSplit(lhsStr, ",");
+  inSpecs.length = tensors.length;
+
+  # Map every index label to its dimension size & record order of appearance
+  `dimMap = local(Map(String, Nat), emptyMap);
+  `varMap = local(Map(String, String), emptyMap);
+  `allLabels = local List(String) [];
+  `labelCount = local(Map(String, Nat), emptyMap);
+  `ti = local Nat 0;
+  `tL = { :
+    ({ : ti.get >= tensors.length; unit } ~
+     { :
+       `ten = tensors.at(ti.get);
+       `sp = inSpecs.at(ti.get);
+       ten.shape.length = sp.length;
+       `ax = local Nat 0;
+       `aL = { :
+         ({ : ax.get >= sp.length; unit } ~
+          { :
+            `ch = sp.charAt(ax.get);
+            `d = ten.shape.at(ax.get);
+            ({ : dimMap.get.has(ch) = Bool.true; dimMap.get.get(ch) = d } ~
+             { : dimMap := dimMap.get.put(ch, d); allLabels := listAppend(allLabels.get, ch) })(unit);
+            varMap := varMap.get.put(ch, ten.variance.at(ax.get));
+            `prevC = ({ : labelCount.get.has(ch) = Bool.true; labelCount.get.get(ch) } ~ { : 0 })(unit);
+            labelCount := labelCount.get.put(ch, prevC + 1);
+            ax +:= 1; aL()
+          })(unit)
+       };
+       aL();
+       ti +:= 1; tL()
+     })(unit)
+  };
+  tL();
+
+  `outLabels = local List(String) [];
+  ({ : arrowPos >= 0;
+     `rhsStr = strSlice(spec, arrowPos + 2, spec.length);
+     `k = local Nat 0;
+     `rL = { : ({ : k.get >= rhsStr.length; unit } ~ { : outLabels := listAppend(outLabels.get, rhsStr.charAt(k.get)); k +:= 1; rL() })(unit) };
+     rL()
+   } ~
+   { :
+     for `lb in allLabels.get do
+       ({ : labelCount.get.get(lb) = 1; outLabels := listAppend(outLabels.get, lb) } ~ { : unit })(unit)
+     od
+   })(unit);
+
+  `outSet = local(FinSet(String), emptyFinSet);
+  for `lb in outLabels.get do outSet := outSet.get.add(lb) od;
+  `sumLabels = local List(String) [];
+  for `lb in allLabels.get do
+    ({ : outSet.get.has(lb) = Bool.false; sumLabels := listAppend(sumLabels.get, lb) } ~ { : unit })(unit)
+  od;
+
+  `outShp = local List(Nat) [];
+  `outVar = local List(String) [];
+  `outTot = local Nat 1;
+  for `lb in outLabels.get do
+    `d = dimMap.get.get(lb);
+    outShp := listAppend(outShp.get, d);
+    outVar := listAppend(outVar.get, varMap.get.get(lb));
+    outTot := outTot.get × d
+  od;
+
+  `sumShp = local List(Nat) [];
+  `sumTot = local Nat 1;
+  for `lb in sumLabels.get do
+    `d = dimMap.get.get(lb);
+    sumShp := listAppend(sumShp.get, d);
+    sumTot := sumTot.get × d
+  od;
+
+  `outStrides = tensorStrides(outShp.get);
+  `sumStrides = tensorStrides(sumShp.get);
+  `tStrides = local List(List(Nat)) [];
+  `tArrs = local List(Any) [];
+  for `ten in tensors do
+    tStrides := listAppend(tStrides.get, tensorStrides(ten.shape));
+    tArrs := listAppend(tArrs.get, asF64Arr(ten.data))
+  od;
+
+  `outData = local(Any, f64New(outTot.get, 0.0));
+  `oi = local Nat 0;
+  `oL = { :
+    ({ : oi.get >= outTot.get; unit } ~
+     { :
+       `idxMap = local(Map(String, Nat), emptyMap);
+       `rem = local(Nat, oi.get);
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= outLabels.get.length; unit } ~
+          { :
+            `st = outStrides.at(j.get);
+            `co = (rem.get - intMod(rem.get, st)) / st;
+            rem := intMod(rem.get, st);
+            idxMap := idxMap.get.put(outLabels.get.at(j.get), co);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+
+       `acc = local(Float64, 0.0);
+       `si = local Nat 0;
+       `sL = { :
+         ({ : si.get >= sumTot.get; unit } ~
+          { :
+            `curMap = local(Map(String, Nat), idxMap.get);
+            `srem = local(Nat, si.get);
+            `sj = local Nat 0;
+            `sjL = { :
+              ({ : sj.get >= sumLabels.get.length; unit } ~
+               { :
+                 `st = sumStrides.at(sj.get);
+                 `co = (srem.get - intMod(srem.get, st)) / st;
+                 srem := intMod(srem.get, st);
+                 curMap := curMap.get.put(sumLabels.get.at(sj.get), co);
+                 sj +:= 1; sjL()
+               })(unit)
+            };
+            sjL();
+            `prod = local(Float64, 1.0);
+            `tk = local Nat 0;
+            `tkL = { :
+              ({ : tk.get >= tensors.length; unit } ~
+               { :
+                 `sp = inSpecs.at(tk.get);
+                 `stL = tStrides.get.at(tk.get);
+                 `off = local Nat 0;
+                 `ax = local Nat 0;
+                 `axL = { :
+                   ({ : ax.get >= sp.length; unit } ~
+                    { :
+                      off := off.get + curMap.get.get(sp.charAt(ax.get)) × stL.at(ax.get);
+                      ax +:= 1; axL()
+                    })(unit)
+                 };
+                 axL();
+                 prod := prod.get × f64Get(tArrs.get.at(tk.get), off.get);
+                 tk +:= 1; tkL()
+               })(unit)
+            };
+            tkL();
+            acc := acc.get + prod.get;
+            si +:= 1; sL()
+          })(unit)
+       };
+       sL();
+       outData := f64Set(outData.get, oi.get, acc.get);
+       oi +:= 1; oL()
+     })(unit)
+  };
+  oL();
+  ({ : outShp.get.length = 0; f64Get(outData.get, 0) } ~
+   { : @<TensorVal : shape = outShp.get; variance = outVar.get; data = outData.get;> })(unit)
+};
+
+# --- Sparse CSR Matrices & Krylov Iterative Solvers (CG, BiCGSTAB, Pure Stream) ---
+
+`sparseCSR = { Nat`rows * Nat`cols * List(Nat)`rowPtr * List(Nat)`colIdx * List(Any)`vals ~>> SparseCSR :
+  rowPtr.length = rows + 1;
+  (colIdx.length == vals.length) = Bool.true;
+  @<SparseCSR : rows = rows; cols = cols; rowPtr = rowPtr; colIdx = colIdx; vals = listToF64Arr(vals);>
+};
+
+`sparseFromDense = { TensorVal`a * Any`tolVal ~>> SparseCSR :
+  a.shape.length = 2;
+  `nr = a.shape.at(0); `nc = a.shape.at(1);
+  `tol = asFloatVal(tolVal);
+  `da = asF64Arr(a.data);
+  `rp = local List(Nat) [0];
+  `ci = local List(Nat) [];
+  `vs = local List(Float64) [];
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get >= nr; unit } ~
+     { :
+       `c = local Nat 0;
+       `cL = { :
+         ({ : c.get >= nc; unit } ~
+          { :
+            `v = f64Get(da, r.get × nc + c.get);
+            ({ : mathAbs(v) > tol;
+               ci := listAppend(ci.get, c.get);
+               vs := listAppend(vs.get, v)
+             } ~ { : unit })(unit);
+            c +:= 1; cL()
+          })(unit)
+       };
+       cL();
+       rp := listAppend(rp.get, ci.get.length);
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  @<SparseCSR : rows = nr; cols = nc; rowPtr = rp.get; colIdx = ci.get; vals = f64FromList(vs.get);>
+};
+
+`sparseToDense = { SparseCSR`sp ~>> TensorVal :
+  `nr = sp.rows; `nc = sp.cols;
+  `out = local(Any, f64New(nr × nc, 0.0));
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get >= nr; unit } ~
+     { :
+       `k = local(Nat, sp.rowPtr.at(r.get));
+       `endK = sp.rowPtr.at(r.get + 1);
+       `kL = { :
+         ({ : k.get >= endK; unit } ~
+          { :
+            out := f64Set(out.get, r.get × nc + sp.colIdx.at(k.get), f64Get(sp.vals, k.get));
+            k +:= 1; kL()
+          })(unit)
+       };
+       kL();
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  @<TensorVal : shape = [nr, nc]; variance = ["up", "down"]; data = out.get;>
+};
+
+`spmv = { SparseCSR`sp * TensorVal`x ~>> TensorVal :
+  x.shape.length = 1;
+  x.shape.at(0) = sp.cols;
+  `dx = asF64Arr(x.data);
+  `out = local(Any, f64New(sp.rows, 0.0));
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get >= sp.rows; unit } ~
+     { :
+       `acc = local(Float64, 0.0);
+       `k = local(Nat, sp.rowPtr.at(r.get));
+       `endK = sp.rowPtr.at(r.get + 1);
+       `kL = { :
+         ({ : k.get >= endK; unit } ~
+          { :
+            acc := acc.get + f64Get(sp.vals, k.get) × f64Get(dx, sp.colIdx.at(k.get));
+            k +:= 1; kL()
+          })(unit)
+       };
+       kL();
+       out := f64Set(out.get, r.get, acc.get);
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  @<TensorVal : shape = [sp.rows]; variance = ["up"]; data = out.get;>
+};
+
+`applyLinOp = { Any`op * TensorVal`x ~>> TensorVal :
+  ({ : isSparseCSR(op) = Bool.true; spmv(op, x) } ~
+   { : isTensorVal(op) = Bool.true; tensorMatMul(op, x) } ~
+   { : op(x) })(unit)
+};
+
+# Conjugate Gradient solver for SPD dense matrix, SparseCSR, or matrix-free operator closure
+`cgSolve = { Any`op * TensorVal`b * Any`tolVal * Nat`maxIter ~>> TensorVal :
+  b.shape.length = 1;
+  `n = b.shape.at(0);
+  `tol = asFloatVal(tolVal);
+  `db = asF64Arr(b.data);
+  `x = local(Any, f64New(n, 0.0));
+  `r = local(Any, db);
+  `p = local(Any, db);
+  `rsOld = local(Float64, f64Dot(db, db));
+  `tol2 = tol × tol;
+  `it = local Nat 0;
+  `loop = { :
+    ({ : it.get >= maxIter; unit } ~
+     { : rsOld.get <= tol2; unit } ~
+     { :
+       `pTen = @<TensorVal : shape = [n]; variance = ["up"]; data = p.get;>;
+       `ap = asF64Arr(applyLinOp(op, pTen).data);
+       `pap = f64Dot(p.get, ap);
+       ({ : mathAbs(pap) <= 0.000000000000000001; it := maxIter } ~
+        { :
+          `alpha = floatDiv(rsOld.get, pap);
+          x := f64Axpy(alpha, p.get, x.get);
+          r := f64Axpy(0.0 - alpha, ap, r.get);
+          `rsNew = f64Dot(r.get, r.get);
+          `beta = floatDiv(rsNew, rsOld.get);
+          p := f64Axpy(beta, p.get, r.get);
+          rsOld := rsNew;
+          it +:= 1
+        })(unit);
+       loop()
+     })(unit)
+  };
+  loop();
+  @<TensorVal : shape = [n]; variance = b.variance; data = x.get;>
+};
+
+# BiCGSTAB solver for general non-symmetric dense/sparse/matrix-free operators
+`bicgstabSolve = { Any`op * TensorVal`b * Any`tolVal * Nat`maxIter ~>> TensorVal :
+  b.shape.length = 1;
+  `n = b.shape.at(0);
+  `tol = asFloatVal(tolVal);
+  `db = asF64Arr(b.data);
+  `x = local(Any, f64New(n, 0.0));
+  `r = local(Any, db);
+  `rHat = db;
+  `rho = local(Float64, 1.0);
+  `alpha = local(Float64, 1.0);
+  `omega = local(Float64, 1.0);
+  `v = local(Any, f64New(n, 0.0));
+  `p = local(Any, f64New(n, 0.0));
+  `it = local Nat 0;
+  `loop = { :
+    ({ : it.get >= maxIter; unit } ~
+     { : f64Norm(r.get) <= tol; unit } ~
+     { :
+       `rhoNew = f64Dot(rHat, r.get);
+       ({ : mathAbs(rhoNew) <= 0.000000000000000001; it := maxIter } ~
+        { :
+          `beta = floatDiv(rhoNew, rho.get) × floatDiv(alpha.get, omega.get);
+          `pMinus = f64Axpy(0.0 - omega.get, v.get, p.get);
+          p := f64Axpy(beta, pMinus, r.get);
+          `pTen = @<TensorVal : shape = [n]; variance = ["up"]; data = p.get;>;
+          v := asF64Arr(applyLinOp(op, pTen).data);
+          `rHv = f64Dot(rHat, v.get);
+          ({ : mathAbs(rHv) <= 0.000000000000000001; it := maxIter } ~
+           { :
+             alpha := floatDiv(rhoNew, rHv);
+             `s = f64Axpy(0.0 - alpha.get, v.get, r.get);
+             ({ : f64Norm(s) <= tol;
+                x := f64Axpy(alpha.get, p.get, x.get);
+                r := s;
+                it := maxIter
+              } ~
+              { :
+                `sTen = @<TensorVal : shape = [n]; variance = ["up"]; data = s;>;
+                `t = asF64Arr(applyLinOp(op, sTen).data);
+                `tt = f64Dot(t, t);
+                omega := ({ : mathAbs(tt) <= 0.000000000000000001; 0.0 } ~ { : floatDiv(f64Dot(t, s), tt) })(unit);
+                x := f64Axpy(omega.get, s, f64Axpy(alpha.get, p.get, x.get));
+                r := f64Axpy(0.0 - omega.get, t, s);
+                rho := rhoNew;
+                it +:= 1
+              })(unit)
+           })(unit)
+        })(unit);
+       loop()
+     })(unit)
+  };
+  loop();
+  @<TensorVal : shape = [n]; variance = b.variance; data = x.get;>
 };
 
 %^export all

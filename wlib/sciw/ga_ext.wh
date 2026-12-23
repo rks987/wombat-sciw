@@ -1,0 +1,1065 @@
+# wlib/sciw/ga_ext.wh -- Phase 1 Grassmann.jl + DirectSum.jl Parity Extensions:
+#   1. Generalized Metric Clifford Algebra `SpaceMV` (arbitrary non-diagonal `MetricTensor(g)`
+#      & explicit null-split CGA `(e_o, e_∞)` via Chevalley-Riesz recursive contraction!)
+#   2. Metric Hodge Star `⋆` (exact for orthogonal, diagonal & non-diagonal metrics!)
+#   3. Multivector Transcendentals: closed-form `log` (elliptic, hyperbolic, parabolic &
+#      exact PGA3 Chasles screw motors!), `sqrt`, `sin`, `cos`
+#   4. Fontijne-Dorst Blade Factorization (`factorize`)
+#   5. General Grade-k `mvToTensorK` & `tensorToMvK` (arbitrary rank k >= 1)
+#   6. Bidirectional Subspace Embeddings (`embedMV` / `projectMV`)
+#   7. Oriented Simplicial Chains, Boundary `∂` & Coboundary `δ` (`∂² = 0`, `δ² = 0`)
+
+%^package wombat.sciw.ga_ext
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.map
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+%^import wombat.sciw.ga
+%^import wombat.sciw.space
+
+# =========================================================================
+# 1. Generalized Metric Clifford Algebra `SpaceMV` over arbitrary `SpaceVal`
+# =========================================================================
+
+`SpaceMV = < :
+  `space : SpaceVal;
+  `terms : List(Any);   # sorted list of (mask : Nat, coeff : Float64)
+>;
+
+`isSpaceMV = { Any`x =>> Bool : valTag(x) == "struct:SpaceMV" };
+
+`mkSpaceMV = { SpaceVal`sp * List(Any)`terms =>> SpaceMV :
+  @<SpaceMV : space = sp; terms = terms;>
+};
+
+`smvScalar = { SpaceVal`sp * Float64`c ~>> SpaceMV :
+  ({ : mathAbs(c) <= GA_EPS; mkSpaceMV(sp, []) } ~
+   { : mkSpaceMV(sp, [(0, c)]) })(unit)
+};
+
+`smvBasis = { SpaceVal`sp * Nat`mask ~>> SpaceMV :
+  mkSpaceMV(sp, [(mask, 1.0)])
+};
+
+`smvAddSub = { SpaceMV`a * SpaceMV`b * Bool`isSub ~>> SpaceMV :
+  a.space.dim = b.space.dim;
+  a.space.name = b.space.name;
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `p in a.terms do (`m, `c) = p; acc := acc.get.put(m, c) od;
+  `sgn = ({ : isSub = Bool.true; 0.0 - 1.0 } ~ { : 1.0 })(unit);
+  for `p in b.terms do
+    (`m, `c) = p;
+    `prev = ({ : acc.get.has(m) = Bool.true; acc.get.get(m) } ~ { : 0.0 })(unit);
+    acc := acc.get.put(m, prev + sgn × c)
+  od;
+  mkSpaceMV(a.space, cleanFloatMap(acc.get))
+};
+
+`smvScale = { SpaceMV`a * Float64`s ~>> SpaceMV :
+  ({ : mathAbs(s) <= GA_EPS; mkSpaceMV(a.space, []) } ~
+   { :
+     `out = local List(Any) [];
+     for `p in a.terms do
+       (`m, `c) = p;
+       `nc = c × s;
+       ({ : mathAbs(nc) > GA_EPS; out := listAppend(out.get, (m, nc)) } ~ { : unit })(unit)
+     od;
+     mkSpaceMV(a.space, out.get)
+   })(unit)
+};
+
+`smvNeg = { SpaceMV`a ~>> SpaceMV : smvScale(a, 0.0 - 1.0) };
+
+# Extract sorted list of set bit positions in `mask`
+`maskBits = { Nat`mask * Nat`dim ~>> List(Nat) :
+  `out = local List(Nat) [];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= dim; unit } ~
+     { :
+       ({ : bitAnd(bitShr(mask, i.get), 1) = 1; out := listAppend(out.get, i.get) } ~ { : unit })(unit);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  out.get
+};
+
+# Vector-blade left contraction under arbitrary symmetric metric g:
+#   e_i ⌋_g e_B = sum_{r} (-1)^r g(e_i, e_{b_r}) e_{B \ {b_r}}
+`vecLContractBladeMetric = { SpaceVal`sp * Nat`bitI * Nat`maskB ~>> List(Any) :
+  `bits = maskBits(maskB, sp.dim);
+  `out = local List(Any) [];
+  `r = local Nat 0;
+  `loop = { :
+    ({ : r.get >= bits.length; unit } ~
+     { :
+       `br = bits.at(r.get);
+       `gval = spaceMetricAt(sp, bitI, br);
+       ({ : mathAbs(gval) > GA_EPS;
+          `sgn = ({ : bitAnd(r.get, 1) = 1; 0.0 - 1.0 } ~ { : 1.0 })(unit);
+          `subM = bitXor(maskB, bitShl(1, br));
+          out := listAppend(out.get, (subM, sgn × gval))
+        } ~ { : unit })(unit);
+       r +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  out.get
+};
+
+# Vector-blade geometric product under arbitrary symmetric metric g:
+#   e_i *_g e_B = (e_i ∧ e_B) + (e_i ⌋_g e_B)
+`vecGpBladeMetric = { SpaceVal`sp * Nat`bitI * Nat`maskB ~>> List(Any) :
+  `acc = local(Map(Nat, Float64), emptyMap);
+  `bitMask = bitShl(1, bitI);
+  ({ : bitAnd(bitMask, maskB) = 0;
+     `sg = reorderSign(bitMask, maskB, sp.dim);
+     `wMask = bitOr(bitMask, maskB);
+     acc := acc.get.put(wMask, ({ : sg < 0; 0.0 - 1.0 } ~ { : 1.0 })(unit))
+   } ~ { : unit })(unit);
+  for `p in vecLContractBladeMetric(sp, bitI, maskB) do
+    (`m, `c) = p;
+    `prev = ({ : acc.get.has(m) = Bool.true; acc.get.get(m) } ~ { : 0.0 })(unit);
+    acc := acc.get.put(m, prev + c)
+  od;
+  cleanFloatMap(acc.get)
+};
+
+# Exact Chevalley-Riesz recursive blade-blade geometric product for ANY symmetric metric g:
+#   e_A *_g e_B = e_i *_g (e_{A'} *_g e_B) - (e_i ⌋_g e_{A'}) *_g e_B
+# where i is the lowest set bit of A and A' = A \ {i}
+`bladeGpMetricRef = static(Any, unit);
+
+`bladeGpMetric = { SpaceVal`sp * Nat`maskA * Nat`maskB ~>> List(Any) :
+  `selfFn = bladeGpMetricRef.get;
+  ({ : maskA = 0; [(maskB, 1.0)] } ~
+   { : maskB = 0; [(maskA, 1.0)] } ~
+   { :
+     # Find lowest set bit i in maskA
+     `bitsA = maskBits(maskA, sp.dim);
+     `bitI = bitsA.at(0);
+     `restA = bitXor(maskA, bitShl(1, bitI));
+     ({ : restA = 0; vecGpBladeMetric(sp, bitI, maskB) } ~
+      { :
+        `acc = local(Map(Nat, Float64), emptyMap);
+        # Term 1: e_i *_g (e_{restA} *_g e_B)
+        `t1 = selfFn(sp, restA, maskB);
+        for `p in t1 do
+          (`mb, `cb) = p;
+          for `q in vecGpBladeMetric(sp, bitI, mb) do
+            (`mr, `cr) = q;
+            `prev = ({ : acc.get.has(mr) = Bool.true; acc.get.get(mr) } ~ { : 0.0 })(unit);
+            acc := acc.get.put(mr, prev + cb × cr)
+          od
+        od;
+        # Term 2: - (e_i ⌋_g e_{restA}) *_g e_B
+        for `cTerm in vecLContractBladeMetric(sp, bitI, restA) do
+          (`mc, `cc) = cTerm;
+          for `q in selfFn(sp, mc, maskB) do
+            (`mr, `cr) = q;
+            `prev = ({ : acc.get.has(mr) = Bool.true; acc.get.get(mr) } ~ { : 0.0 })(unit);
+            acc := acc.get.put(mr, prev - cc × cr)
+          od
+        od;
+        cleanFloatMap(acc.get)
+      })(unit)
+   })(unit)
+};
+bladeGpMetricRef := bladeGpMetric;
+
+`smvGp = { SpaceMV`a * SpaceMV`b ~>> SpaceMV :
+  a.space.dim = b.space.dim;
+  a.space.name = b.space.name;
+  `sp = a.space;
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `pa in a.terms do
+    (`ma, `ca) = pa;
+    for `pb in b.terms do
+      (`mb, `cb) = pb;
+      `prod = bladeGpMetric(sp, ma, mb);
+      `cab = ca × cb;
+      for `pr in prod do
+        (`mr, `cr) = pr;
+        `prev = ({ : acc.get.has(mr) = Bool.true; acc.get.get(mr) } ~ { : 0.0 })(unit);
+        acc := acc.get.put(mr, prev + cab × cr)
+      od
+    od
+  od;
+  mkSpaceMV(sp, cleanFloatMap(acc.get))
+};
+
+`smvWedge = { SpaceMV`a * SpaceMV`b ~>> SpaceMV :
+  a.space.dim = b.space.dim;
+  `sp = a.space;
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `pa in a.terms do
+    (`ma, `ca) = pa;
+    for `pb in b.terms do
+      (`mb, `cb) = pb;
+      ({ : bitAnd(ma, mb) = 0;
+         `sg = reorderSign(ma, mb, sp.dim);
+         `mc = bitOr(ma, mb);
+         `prev = ({ : acc.get.has(mc) = Bool.true; acc.get.get(mc) } ~ { : 0.0 })(unit);
+         `delta = ({ : sg < 0; 0.0 - ca × cb } ~ { : ca × cb })(unit);
+         acc := acc.get.put(mc, prev + delta)
+       } ~ { : unit })(unit)
+    od
+  od;
+  mkSpaceMV(sp, cleanFloatMap(acc.get))
+};
+
+`smvGrade = { SpaceMV`a * Nat`k ~>> SpaceMV :
+  `out = local List(Any) [];
+  for `p in a.terms do (`m, `c) = p; ({ : bitPopcount(m) = k; out := listAppend(out.get, p) } ~ { : unit })(unit) od;
+  mkSpaceMV(a.space, out.get)
+};
+
+`smvScalarPart = { SpaceMV`a ~>> Float64 :
+  `res = local(Float64, 0.0);
+  for `p in a.terms do (`m, `c) = p; ({ : m = 0; res := c } ~ { : unit })(unit) od;
+  res.get
+};
+
+`smvReverse = { SpaceMV`a ~>> SpaceMV :
+  `out = local List(Any) [];
+  for `p in a.terms do
+    (`m, `c) = p;
+    `k = bitPopcount(m);
+    `neg = bitAnd((k × (k - 1)) / 2, 1) == 1;
+    out := listAppend(out.get, (m, ({ : neg = Bool.true; 0.0 - c } ~ { : c })(unit)))
+  od;
+  mkSpaceMV(a.space, out.get)
+};
+
+`smvLContract = { SpaceMV`a * SpaceMV`b ~>> SpaceMV :
+  a.space.dim = b.space.dim;
+  `sp = a.space;
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `pa in a.terms do
+    (`ma, `ca) = pa;
+    `ga = bitPopcount(ma);
+    for `pb in b.terms do
+      (`mb, `cb) = pb;
+      `gb = bitPopcount(mb);
+      ({ : ga <= gb;
+         `tgt = gb - ga;
+         `prod = bladeGpMetric(sp, ma, mb);
+         `cab = ca × cb;
+         for `pr in prod do
+           (`mr, `cr) = pr;
+           ({ : bitPopcount(mr) = tgt;
+              `prev = ({ : acc.get.has(mr) = Bool.true; acc.get.get(mr) } ~ { : 0.0 })(unit);
+              acc := acc.get.put(mr, prev + cab × cr)
+            } ~ { : unit })(unit)
+         od
+       } ~ { : unit })(unit)
+    od
+  od;
+  mkSpaceMV(sp, cleanFloatMap(acc.get))
+};
+
+`smvRContract = { SpaceMV`a * SpaceMV`b ~>> SpaceMV :
+  a.space.dim = b.space.dim;
+  `sp = a.space;
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `pa in a.terms do
+    (`ma, `ca) = pa;
+    `ga = bitPopcount(ma);
+    for `pb in b.terms do
+      (`mb, `cb) = pb;
+      `gb = bitPopcount(mb);
+      ({ : gb <= ga;
+         `tgt = ga - gb;
+         `prod = bladeGpMetric(sp, ma, mb);
+         `cab = ca × cb;
+         for `pr in prod do
+           (`mr, `cr) = pr;
+           ({ : bitPopcount(mr) = tgt;
+              `prev = ({ : acc.get.has(mr) = Bool.true; acc.get.get(mr) } ~ { : 0.0 })(unit);
+              acc := acc.get.put(mr, prev + cab × cr)
+            } ~ { : unit })(unit)
+         od
+       } ~ { : unit })(unit)
+    od
+  od;
+  mkSpaceMV(sp, cleanFloatMap(acc.get))
+};
+
+`smvInner = { SpaceMV`a * SpaceMV`b ~>> SpaceMV :
+  a.space.dim = b.space.dim;
+  `sp = a.space;
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `pa in a.terms do
+    (`ma, `ca) = pa;
+    `ga = bitPopcount(ma);
+    for `pb in b.terms do
+      (`mb, `cb) = pb;
+      `gb = bitPopcount(mb);
+      `tgt = ({ : ga >= gb; ga - gb } ~ { : gb - ga })(unit);
+      `prod = bladeGpMetric(sp, ma, mb);
+      `cab = ca × cb;
+      for `pr in prod do
+        (`mr, `cr) = pr;
+        ({ : bitPopcount(mr) = tgt;
+           `prev = ({ : acc.get.has(mr) = Bool.true; acc.get.get(mr) } ~ { : 0.0 })(unit);
+           acc := acc.get.put(mr, prev + cab × cr)
+         } ~ { : unit })(unit)
+      od
+    od
+  od;
+  mkSpaceMV(sp, cleanFloatMap(acc.get))
+};
+
+`smvInv = { SpaceMV`a ~>> SpaceMV :
+  a.terms.length > 0;
+  `rev = smvReverse(a);
+  `prod = smvGp(a, rev);
+  prod.terms.length = 1;
+  (`m0, `c0) = prod.terms.at(0);
+  m0 = 0;
+  mathAbs(c0) > GA_EPS;
+  smvScale(rev, floatDiv(1.0, c0))
+};
+
+`smvSandwich = { SpaceMV`r * SpaceMV`x ~>> SpaceMV :
+  smvGp(smvGp(r, x), smvInv(r))
+};
+
+`smvToLatex = { SpaceMV`mv ~>> String :
+  ({ : mv.terms.length = 0; "0" } ~
+   { :
+     `ps = local List(String) [];
+     for `p in mv.terms do
+       (`m, `c) = p;
+       `b = spaceBladeLatex(mv.space, m);
+       `s = ({ : m = 0; floatFormat(c) } ~
+             { : mathAbs(c - 1.0) <= 0.000000000001; b } ~
+             { : mathAbs(c + 1.0) <= 0.000000000001; "-" + b } ~
+             { : floatFormat(c) + " " + b })(unit);
+       ps := listAppend(ps.get, s)
+     od;
+     strReplace(strJoin(" + ", ps.get), "+ -", "- ")
+   })(unit)
+};
+
+# Build convenient algebra handle from any `SpaceVal` (general MetricTensor / Null CGA / DirectSum!)
+`makeSpaceAlg = { SpaceVal`sp ~>> Any :
+  `d = sp.dim;
+  `b = { Nat`k ~>> SpaceMV :
+    ({ : k < d; smvBasis(sp, bitShl(1, k)) } ~ { : smvScalar(sp, 0.0) })(unit)
+  };
+  `fullMask = bitShl(1, d) - 1;
+  @< :
+    `space = sp;
+    `dim = d;
+    `one = smvScalar(sp, 1.0);
+    `I = smvBasis(sp, fullMask);
+    `basis = { Nat`idx ~>> SpaceMV : smvBasis(sp, bitShl(1, idx)) };
+    `blade = { List(Nat)`idxs ~>> SpaceMV :
+      `acc = local(SpaceMV, smvScalar(sp, 1.0));
+      for `k in idxs do acc := smvWedge(acc.get, smvBasis(sp, bitShl(1, k))) od;
+      acc.get
+    };
+    `e0 = b(0); `e1 = b(1); `e2 = b(2); `e3 = b(3); `e4 = b(4); `e5 = b(5);
+    `eo = ({ : sp.kind = "null"; b(0) } ~ { : b(0) })(unit);
+    `einf = ({ : sp.kind = "null"; b(d - 1) } ~ { : b(d - 1) })(unit);
+  >
+};
+
+# Conformal GA null-basis helper: embed 3D Euclidean point (x, y, z) into null CGA3:
+#   P(x, y, z) = e_o + x e_1 + y e_2 + z e_3 + (1/2)(x^2 + y^2 + z^2) e_∞   (P^2 == 0!)
+`cgaNullPoint = { Any`alg * List(Any)`coords ~>> SpaceMV :
+  `sp = alg.space;
+  sp.kind = "null";
+  `d = sp.dim;
+  coords.length = d - 2;
+  `acc = local(SpaceMV, alg.eo);
+  `r2 = local(Float64, 0.0);
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= coords.length; unit } ~
+     { :
+       `xi = asFloatVal(coords.at(i.get));
+       r2 := r2.get + xi × xi;
+       acc := smvAddSub(acc.get, smvScale(smvBasis(sp, bitShl(1, i.get + 1)), xi), Bool.false);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  smvAddSub(acc.get, smvScale(alg.einf, 0.5 × r2.get), Bool.false)
+};
+
+# =========================================================================
+# 2. Metric Hodge Star `⋆` (exact for Cl(p,q,0) AND general MetricTensor(g))
+# =========================================================================
+
+# Enumerate all C(n, k) bitmasks of popcount k in 0..2^n-1
+`gradeMasks = { Nat`n * Nat`k ~>> List(Nat) :
+  `out = local List(Nat) [];
+  `recRef = local Any unit;
+  `rec = { Nat`start * Nat`rem * Nat`cur ~>> Unit :
+    `fn = recRef.get;
+    ({ : rem = 0; out := listAppend(out.get, cur); unit } ~
+     { :
+       `i = local(Nat, start);
+       `loop = { :
+         ({ : i.get + rem > n; unit } ~
+          { : fn(i.get + 1, rem - 1, bitOr(cur, bitShl(1, i.get))); i +:= 1; loop() })(unit)
+       };
+       loop()
+     })(unit)
+  };
+  recRef := rec;
+  rec(0, k, 0);
+  out.get
+};
+
+# Determinant of k x k submatrix g[bitsA, bitsB] (exact metric inner product ⟨e_A, e_B⟩_g)
+`bladeMetricDet = { SpaceVal`sp * List(Nat)`bitsA * List(Nat)`bitsB ~>> Float64 :
+  `k = bitsA.length;
+  ({ : k = 0; 1.0 } ~
+   { : k = 1; spaceMetricAt(sp, bitsA.at(0), bitsB.at(0)) } ~
+   { :
+     `sub = local(Any, f64New(k × k, 0.0));
+     `i = local Nat 0;
+     `iL = { :
+       ({ : i.get >= k; unit } ~
+        { :
+          `j = local Nat 0;
+          `jL = { :
+            ({ : j.get >= k; unit } ~
+             { :
+               sub := f64Set(sub.get, i.get × k + j.get, spaceMetricAt(sp, bitsA.at(i.get), bitsB.at(j.get)));
+               j +:= 1; jL()
+             })(unit)
+          };
+          jL();
+          i +:= 1; iL()
+        })(unit)
+     };
+     iL();
+     f64Det(sub.get, k)
+   })(unit)
+};
+
+# Fast exact metric Hodge star `⋆` for non-degenerate `FloatMV` (Cl(p, q, 0)):
+#   e_A ∧ (⋆ e_A) = ⟨e_A, e_A⟩_g * I
+`gaHodge1 = { FloatMV`a ~>> FloatMV :
+  `s = a.sig;
+  s.r = 0;
+  `d = sigDim(s);
+  `imask = sigPseudoMask(s);
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `p in a.terms do
+    (`m, `c) = p;
+    `comp = bitXor(imask, m);
+    `sg = reorderSign(m, comp, d);
+    # Metric inner product ⟨e_m, e_m⟩_g = product of g_{ii} for i in m
+    `mSgn = local(Int, 1);
+    `b = local Nat 0;
+    `bL = { :
+      ({ : b.get >= d; unit } ~
+       { :
+         ({ : bitAnd(bitShr(m, b.get), 1) = 1;
+            `mv = sigMetricBit(s, b.get);
+            ({ : mv < 0; mSgn := 0 - mSgn.get } ~ { : unit })(unit)
+          } ~ { : unit })(unit);
+         b +:= 1; bL()
+       })(unit)
+    };
+    bL();
+    `totSgn = sg × mSgn.get;
+    `delta = ({ : totSgn < 0; 0.0 - c } ~ { : c })(unit);
+    `prev = ({ : acc.get.has(comp) = Bool.true; acc.get.get(comp) } ~ { : 0.0 })(unit);
+    acc := acc.get.put(comp, prev + delta)
+  od;
+  mkFloatMV(s, cleanFloatMap(acc.get))
+};
+
+# General metric Hodge star `⋆` for ANY non-degenerate `SpaceMV` (including non-diagonal MetricTensor(g)!):
+#   ⋆ e_A = (1 / sqrt(|det g|)) * sum_{|B|=k} det(g_{A,B}) * sgn(B, B^c) * e_{B^c}
+`smvHodge1 = { SpaceMV`a ~>> SpaceMV :
+  `sp = a.space;
+  sp.hasInvMetric = Bool.true;
+  `d = sp.dim;
+  `imask = bitShl(1, d) - 1;
+  `invSqrtDet = floatDiv(1.0, mathSqrt(mathAbs(sp.metricDet)));
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `p in a.terms do
+    (`mA, `cA) = p;
+    `k = bitPopcount(mA);
+    `bitsA = maskBits(mA, d);
+    for `mB in gradeMasks(d, k) do
+      `bitsB = maskBits(mB, d);
+      `detAB = bladeMetricDet(sp, bitsA, bitsB);
+      ({ : mathAbs(detAB) > GA_EPS;
+         `comp = bitXor(imask, mB);
+         `sg = reorderSign(mB, comp, d);
+         `sgnF = ({ : sg < 0; 0.0 - 1.0 } ~ { : 1.0 })(unit);
+         `delta = cA × detAB × sgnF × invSqrtDet;
+         `prev = ({ : acc.get.has(comp) = Bool.true; acc.get.get(comp) } ~ { : 0.0 })(unit);
+         acc := acc.get.put(comp, prev + delta)
+       } ~ { : unit })(unit)
+    od
+  od;
+  mkSpaceMV(sp, cleanFloatMap(acc.get))
+};
+
+# =========================================================================
+# 3. Multivector Transcendentals: Closed-Form `log`, `sqrt`, `sin`, `cos`
+# =========================================================================
+
+`gaLog1 = { FloatMV`a ~>> FloatMV :
+  `s = a.sig;
+  `sc = gaScalar1(a);
+  `b2 = gaGrade1(a, 2);
+  `b4 = gaGrade1(a, 4);
+  # 1. Pure scalar > 0
+  ({ : b2.terms.length = 0; b4.terms.length = 0; sc > 0.0;
+     gaScalarMV(s, mathLog(sc))
+   } ~
+   # 2. Exact PGA3 Chasles Screw Motor: M = s + B_e + B_0 + p * e_{0123}
+   { : s.p = 3; s.q = 0; s.r = 1;
+     `e0Mask = 1;
+     `beTerms = local List(Any) [];
+     `b0Terms = local List(Any) [];
+     for `p in b2.terms do
+       (`m, `c) = p;
+       ({ : bitAnd(m, e0Mask) = 0; beTerms := listAppend(beTerms.get, p) } ~
+        { : b0Terms := listAppend(b0Terms.get, p) })(unit)
+     od;
+     `Be = mkFloatMV(s, beTerms.get);
+     `B0 = mkFloatMV(s, b0Terms.get);
+     `pCoeff = local(Float64, 0.0);
+     for `q in b4.terms do (`m, `c) = q; ({ : m = 15; pCoeff := c } ~ { : unit })(unit) od;
+     `beSq = gaScalar1(gaGp(Be, Be));
+     `u = mathSqrt(mathAbs(beSq));
+     ({ : u <= 0.0000000001;
+        # Pure PGA3 translator M = s + B_0
+        gaScale(B0, floatDiv(1.0, sc))
+      } ~
+      { :
+        `phi = mathAtan2(u, sc);
+        `term1 = gaScale(b2, floatDiv(phi, u));
+        `pVal = pCoeff.get;
+        ({ : mathAbs(pVal) <= GA_EPS; term1 } ~
+         { :
+           `I4 = gaBasisMV(s, 15);
+           `BeI4 = gaGp(Be, I4);
+           `fac = floatDiv(pVal, u × u) × (floatDiv(phi × sc, u) - 1.0);
+           gaAddSub2(term1, gaScale(BeI4, fac), Bool.false)
+         })(unit)
+      })(unit)
+   } ~
+   # 3. Simple rotor/spinor/translator R = s + B where B^2 = alpha (scalar)
+   { :
+     `bSq = gaGp(b2, b2);
+     ({ : bSq.terms.length = 0;
+        # Parabolic / null bivector (B^2 == 0)
+        gaAddSub2(gaScalarMV(s, mathLog(mathAbs(sc))), gaScale(b2, floatDiv(1.0, sc)), Bool.false)
+      } ~
+      { : bSq.terms.length = 1;
+        (`m0, `alpha) = bSq.terms.at(0);
+        m0 = 0;
+        ({ : alpha < 0.0;
+           `w = mathSqrt(0.0 - alpha);
+           `ang = mathAtan2(w, sc);
+           `rad = mathSqrt(sc × sc + w × w);
+           `scPart = ({ : mathAbs(rad - 1.0) < 0.000000000001; gaScalarMV(s, 0.0) } ~
+                      { : gaScalarMV(s, mathLog(rad)) })(unit);
+           gaAddSub2(scPart, gaScale(b2, floatDiv(ang, w)), Bool.false)
+         } ~
+         { :
+           `w = mathSqrt(alpha);
+           # Hyperbolic boost: cosh(phi) = s/r, sinh(phi) = w/r -> phi = 0.5 * ln((s+w)/(s-w))
+           `norm2 = sc × sc - w × w;
+           norm2 > 0.0;
+           `phi = 0.5 × mathLog(floatDiv(sc + w, sc - w));
+           `rad = mathSqrt(norm2);
+           `scPart = ({ : mathAbs(rad - 1.0) < 0.000000000001; gaScalarMV(s, 0.0) } ~
+                      { : gaScalarMV(s, mathLog(rad)) })(unit);
+           gaAddSub2(scPart, gaScale(b2, floatDiv(phi, w)), Bool.false)
+         })(unit)
+      } ~
+      { : @⊥ })(unit)
+   })(unit)
+};
+
+`gaSqrt1 = { FloatMV`a ~>> FloatMV :
+  gaExp1(gaScale(gaLog1(a), 0.5))
+};
+
+`gaSin1 = { FloatMV`a ~>> FloatMV :
+  `s = a.sig;
+  ({ : a.terms.length = 0; mkFloatMV(s, []) } ~
+   { :
+     `a2 = gaGp(a, a);
+     `acc = local(FloatMV, a);
+     `term = local(FloatMV, a);
+     `k = local Nat 1;
+     `loop = { :
+       ({ : k.get >= 16; unit } ~
+        { : term.get.terms.length = 0; unit } ~
+        { :
+          `d = intToFloat((2 × k.get) × (2 × k.get + 1));
+          term := gaScale(gaGp(term.get, a2), floatDiv(0.0 - 1.0, d));
+          acc := gaAddSub2(acc.get, term.get, Bool.false);
+          k +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     acc.get
+   })(unit)
+};
+
+`gaCos1 = { FloatMV`a ~>> FloatMV :
+  `s = a.sig;
+  `one = gaScalarMV(s, 1.0);
+  ({ : a.terms.length = 0; one } ~
+   { :
+     `a2 = gaGp(a, a);
+     `acc = local(FloatMV, one);
+     `term = local(FloatMV, one);
+     `k = local Nat 1;
+     `loop = { :
+       ({ : k.get >= 16; unit } ~
+        { : term.get.terms.length = 0; unit } ~
+        { :
+          `d = intToFloat((2 × k.get - 1) × (2 × k.get));
+          term := gaScale(gaGp(term.get, a2), floatDiv(0.0 - 1.0, d));
+          acc := gaAddSub2(acc.get, term.get, Bool.false);
+          k +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     acc.get
+   })(unit)
+};
+
+# =========================================================================
+# 4. Fontijne-Dorst Blade Factorization (`factorize(B) -> (scale, [v1..vk])`)
+# =========================================================================
+
+`gaFactorize = { FloatMV`b ~>> (Float64 * List(FloatMV)) :
+  b.terms.length > 0;
+  `s = b.sig;
+  `d = sigDim(s);
+  # Find dominant basis blade mask in B
+  `bestMask = local Nat 0;
+  `bestAbs = local(Float64, 0.0 - 1.0);
+  for `p in b.terms do
+    (`m, `c) = p;
+    `ac = mathAbs(c);
+    ({ : ac > bestAbs.get; bestAbs := ac; bestMask := m } ~ { : unit })(unit)
+  od;
+  `k = bitPopcount(bestMask.get);
+  ({ : k = 0; (gaScalar1(b), []) } ~
+   { : k = 1;
+     `nrm = gaNorm1(b);
+     ({ : nrm > GA_EPS; (nrm, [gaScale(b, floatDiv(1.0, nrm))]) } ~
+      { : (1.0, [b]) })(unit)
+   } ~
+   { :
+     `bits = maskBits(bestMask.get, d);
+     `curB = local(FloatMV, b);
+     `factors = local List(FloatMV) [];
+     `i = local Nat 0;
+     `loop = { :
+       ({ : i.get + 1 >= k; unit } ~
+        { :
+          `ei = gaBasisMV(s, bitShl(1, bits.at(i.get)));
+          # Project ei onto blade subspace: f = (ei ⌋ curB) * inv(curB)
+          `proj = gaGrade1(gaGp(gaLContract2(ei, curB.get), gaInv1(curB.get)), 1);
+          `fnrm = gaNorm1(proj);
+          `fUnit = ({ : fnrm > GA_EPS; gaScale(proj, floatDiv(1.0, fnrm)) } ~ { : proj })(unit);
+          factors := listAppend(factors.get, fUnit);
+          curB := gaLContract2(gaInv1(fUnit), curB.get);
+          i +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     `lastV = gaGrade1(curB.get, 1);
+     `lnrm = gaNorm1(lastV);
+     `lastUnit = ({ : lnrm > GA_EPS; gaScale(lastV, floatDiv(1.0, lnrm)) } ~ { : lastV })(unit);
+     factors := listAppend(factors.get, lastUnit);
+     # Reconstruct wedge product and compute exact signed scale factor!
+     `wAcc = local(FloatMV, gaScalarMV(s, 1.0));
+     for `fv in factors.get do wAcc := gaWedge2(wAcc.get, fv) od;
+     `wBest = local(Float64, 0.0);
+     `bBest = local(Float64, 0.0);
+     for `p in wAcc.get.terms do (`m, `c) = p; ({ : m = bestMask.get; wBest := c } ~ { : unit })(unit) od;
+     for `p in b.terms do (`m, `c) = p; ({ : m = bestMask.get; bBest := c } ~ { : unit })(unit) od;
+     `scl = floatDiv(bBest.get, wBest.get);
+     (scl, factors.get)
+   })(unit)
+};
+
+# =========================================================================
+# 5. General Grade-k `mvToTensorK` & `tensorToMvK` (arbitrary rank k >= 1)
+# =========================================================================
+
+# Compute sign (+1 or -1) of sorting a list of k distinct indices; returns 0 if any duplicate!
+`permParity = { List(Nat)`idxs ~>> Int :
+  `k = idxs.length;
+  `dup = local(Bool, Bool.false);
+  `inv = local Nat 0;
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= k; unit } ~
+     { : dup.get = Bool.true; unit } ~
+     { :
+       `ai = idxs.at(i.get);
+       `j = local(Nat, i.get + 1);
+       `jL = { :
+         ({ : j.get >= k; unit } ~
+          { : dup.get = Bool.true; unit } ~
+          { :
+            `aj = idxs.at(j.get);
+            ({ : ai = aj; dup := Bool.true } ~
+             { : ai > aj; inv +:= 1 } ~
+             { : unit })(unit);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  ({ : dup.get = Bool.true; 0 } ~
+   { : bitAnd(inv.get, 1) = 1; 0 - 1 } ~
+   { : 1 })(unit)
+};
+
+`mvToTensorGeneral = { FloatMV`mv * Nat`k ~>> TensorVal :
+  `n = sigDim(mv.sig);
+  k >= 1;
+  # Build lookup map for grade-k terms
+  `cMap = local(Map(Nat, Float64), emptyMap);
+  for `p in mv.terms do
+    (`m, `c) = p;
+    ({ : bitPopcount(m) = k; cMap := cMap.get.put(m, c) } ~ { : unit })(unit)
+  od;
+  `shp = local List(Nat) [];
+  `vars = local List(String) [];
+  `tot = local Nat 1;
+  `ax = local Nat 0;
+  `sL = { :
+    ({ : ax.get >= k; unit } ~
+     { :
+       shp := listAppend(shp.get, n);
+       vars := listAppend(vars.get, "up");
+       tot := tot.get × n;
+       ax +:= 1; sL()
+     })(unit)
+  };
+  sL();
+  `st = tensorStrides(shp.get);
+  `out = local(Any, f64New(tot.get, 0.0));
+  `idx = local Nat 0;
+  `loop = { :
+    ({ : idx.get >= tot.get; unit } ~
+     { :
+       `rem = local(Nat, idx.get);
+       `coords = local List(Nat) [];
+       `mask = local Nat 0;
+       `a = local Nat 0;
+       `aL = { :
+         ({ : a.get >= k; unit } ~
+          { :
+            `s0 = st.at(a.get);
+            `co = (rem.get - intMod(rem.get, s0)) / s0;
+            rem := intMod(rem.get, s0);
+            coords := listAppend(coords.get, co);
+            mask := bitOr(mask.get, bitShl(1, co));
+            a +:= 1; aL()
+          })(unit)
+       };
+       aL();
+       `par = permParity(coords.get);
+       ({ : par ≠ 0; cMap.get.has(mask.get) = Bool.true;
+          `c = cMap.get.get(mask.get);
+          `val = ({ : par < 0; 0.0 - c } ~ { : c })(unit);
+          out := f64Set(out.get, idx.get, val)
+        } ~ { : unit })(unit);
+       idx +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  @<TensorVal : shape = shp.get; variance = vars.get; data = out.get;>
+};
+
+`tensorToMvGeneral = { TensorVal`t * Any`alg ~>> FloatMV :
+  `s = alg.sig;
+  `n = sigDim(s);
+  `k = t.shape.length;
+  k >= 1;
+  for `d in t.shape do d = n od;
+  # Compute k! for antisymmetrization normalization
+  `kFact = local(Float64, 1.0);
+  `fi = local Nat 2;
+  `fL = { : ({ : fi.get > k; unit } ~ { : kFact := kFact.get × intToFloat(fi.get); fi +:= 1; fL() })(unit) };
+  fL();
+  `invKF = floatDiv(1.0, kFact.get);
+  `dt = asF64Arr(t.data);
+  `st = tensorStrides(t.shape);
+  `tot = dt.length;
+  `acc = local(Map(Nat, Float64), emptyMap);
+  `idx = local Nat 0;
+  `loop = { :
+    ({ : idx.get >= tot; unit } ~
+     { :
+       `v = f64Get(dt, idx.get);
+       ({ : mathAbs(v) > GA_EPS;
+          `rem = local(Nat, idx.get);
+          `coords = local List(Nat) [];
+          `mask = local Nat 0;
+          `a = local Nat 0;
+          `aL = { :
+            ({ : a.get >= k; unit } ~
+             { :
+               `s0 = st.at(a.get);
+               `co = (rem.get - intMod(rem.get, s0)) / s0;
+               rem := intMod(rem.get, s0);
+               coords := listAppend(coords.get, co);
+               mask := bitOr(mask.get, bitShl(1, co));
+               a +:= 1; aL()
+             })(unit)
+          };
+          aL();
+          `par = permParity(coords.get);
+          ({ : par ≠ 0;
+             `delta = ({ : par < 0; 0.0 - v } ~ { : v })(unit) × invKF;
+             `prev = ({ : acc.get.has(mask.get) = Bool.true; acc.get.get(mask.get) } ~ { : 0.0 })(unit);
+             acc := acc.get.put(mask.get, prev + delta)
+           } ~ { : unit })(unit)
+        } ~ { : unit })(unit);
+       idx +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  mkFloatMV(s, cleanFloatMap(acc.get))
+};
+
+# =========================================================================
+# 6. Bidirectional Subspace Embedding Lift & Projection (`SubspaceEmbed`)
+# =========================================================================
+
+`embedSpaceMV = { SubspaceEmbed`emb * SpaceMV`mv ~>> SpaceMV :
+  mv.space.dim = emb.src.dim;
+  `dSrc = emb.src.dim;
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `p in mv.terms do
+    (`m, `c) = p;
+    `bits = maskBits(m, dSrc);
+    `dstIdxs = local List(Nat) [];
+    `dstMask = local Nat 0;
+    for `b in bits do
+      `db = emb.indices.at(b);
+      dstIdxs := listAppend(dstIdxs.get, db);
+      dstMask := bitOr(dstMask.get, bitShl(1, db))
+    od;
+    `par = permParity(dstIdxs.get);
+    `val = ({ : par < 0; 0.0 - c } ~ { : c })(unit);
+    `prev = ({ : acc.get.has(dstMask.get) = Bool.true; acc.get.get(dstMask.get) } ~ { : 0.0 })(unit);
+    acc := acc.get.put(dstMask.get, prev + val)
+  od;
+  mkSpaceMV(emb.dst, cleanFloatMap(acc.get))
+};
+
+`projectSpaceMV = { SubspaceEmbed`emb * SpaceMV`mv ~>> SpaceMV :
+  mv.space.dim = emb.dst.dim;
+  # Build reverse map dstBit -> srcBit
+  `revMap = local(Map(Nat, Nat), emptyMap);
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= emb.indices.length; unit } ~
+     { : revMap := revMap.get.put(emb.indices.at(i.get), i.get); i +:= 1; iL() })(unit)
+  };
+  iL();
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `p in mv.terms do
+    (`m, `c) = p;
+    `bits = maskBits(m, emb.dst.dim);
+    `allIn = local(Bool, Bool.true);
+    `srcIdxs = local List(Nat) [];
+    `srcMask = local Nat 0;
+    for `db in bits do
+      ({ : revMap.get.has(db) = Bool.true;
+         `sb = revMap.get.get(db);
+         srcIdxs := listAppend(srcIdxs.get, sb);
+         srcMask := bitOr(srcMask.get, bitShl(1, sb))
+       } ~ { : allIn := Bool.false })(unit)
+    od;
+    ({ : allIn.get = Bool.true;
+       `par = permParity(srcIdxs.get);
+       `val = ({ : par < 0; 0.0 - c } ~ { : c })(unit);
+       `prev = ({ : acc.get.has(srcMask.get) = Bool.true; acc.get.get(srcMask.get) } ~ { : 0.0 })(unit);
+       acc := acc.get.put(srcMask.get, prev + val)
+     } ~ { : unit })(unit)
+  od;
+  mkSpaceMV(emb.src, cleanFloatMap(acc.get))
+};
+
+# =========================================================================
+# 7. Oriented Simplicial Chains, Boundary `∂` & Coboundary `δ`
+# =========================================================================
+
+`ChainVal = < :
+  `dim : Int;
+  `terms : List(Any);   # sorted list of (verts : List(Nat), coeff : Float64)
+>;
+
+`isChainVal = { Any`x =>> Bool : valTag(x) == "struct:ChainVal" };
+
+`simplexKey = { List(Nat)`verts ~>> String :
+  `ps = local List(String) [];
+  for `v in verts do ps := listAppend(ps.get, toString(v)) od;
+  strJoin(",", ps.get)
+};
+
+# Canonicalize oriented simplex `[v0, ..., vk]` -> `(sign, sortedVerts)` (sign == 0 if degenerate)
+`canonSimplex = { List(Nat)`verts ~>> (Int * List(Nat)) :
+  `par = permParity(verts);
+  ({ : par = 0; (0, []) } ~
+   { :
+     # Simple insertion sort of distinct Nats
+     `out = local List(Nat) [];
+     for `x in verts do
+       `cur = out.get;
+       `pos = local Nat 0;
+       `pL = { : ({ : pos.get < cur.length; cur.at(pos.get) < x; pos +:= 1; pL() } ~ { : unit })(unit) };
+       pL();
+       out := listConcat(listAppend(listSlice(cur, 0, pos.get), x), listSlice(cur, pos.get, cur.length))
+     od;
+     (par, out.get)
+   })(unit)
+};
+
+`cleanChainAcc = { Int`dim * Map(String, Any)`vMap * Map(String, Float64)`cMap ~>> ChainVal :
+  `out = local List(Any) [];
+  for `pair in cMap.entries do
+    (`k, `c) = pair;
+    ({ : mathAbs(c) > GA_EPS; out := listAppend(out.get, (vMap.get(k), c)) } ~ { : unit })(unit)
+  od;
+  @<ChainVal : dim = dim; terms = out.get;>
+};
+
+`simplex = { List(Nat)`verts ~>> ChainVal :
+  verts.length >= 1;
+  `dim = verts.length - 1;
+  (`sgn, `sv) = canonSimplex(verts);
+  ({ : sgn = 0; @<ChainVal : dim = dim; terms = [];> } ~
+   { : @<ChainVal : dim = dim; terms = [(sv, ({ : sgn < 0; 0.0 - 1.0 } ~ { : 1.0 })(unit))];> })(unit)
+};
+
+`chainAddSub = { ChainVal`a * ChainVal`b * Bool`isSub ~>> ChainVal :
+  a.dim = b.dim;
+  `vMap = local(Map(String, Any), emptyMap);
+  `cMap = local(Map(String, Float64), emptyMap);
+  for `p in a.terms do
+    (`vs, `c) = p; `k = simplexKey(vs);
+    vMap := vMap.get.put(k, vs);
+    cMap := cMap.get.put(k, c)
+  od;
+  `sgn = ({ : isSub = Bool.true; 0.0 - 1.0 } ~ { : 1.0 })(unit);
+  for `p in b.terms do
+    (`vs, `c) = p; `k = simplexKey(vs);
+    vMap := vMap.get.put(k, vs);
+    `prev = ({ : cMap.get.has(k) = Bool.true; cMap.get.get(k) } ~ { : 0.0 })(unit);
+    cMap := cMap.get.put(k, prev + sgn × c)
+  od;
+  cleanChainAcc(a.dim, vMap.get, cMap.get)
+};
+
+`chainScale = { ChainVal`a * Float64`s ~>> ChainVal :
+  `out = local List(Any) [];
+  for `p in a.terms do
+    (`vs, `c) = p;
+    `nc = c × s;
+    ({ : mathAbs(nc) > GA_EPS; out := listAppend(out.get, (vs, nc)) } ~ { : unit })(unit)
+  od;
+  @<ChainVal : dim = a.dim; terms = out.get;>
+};
+
+# Topological boundary operator ∂_k : C_k -> C_{k-1}  (satisfies ∂_{k-1} ∘ ∂_k = 0!)
+`boundary = { ChainVal`ch ~>> ChainVal :
+  ({ : ch.dim <= 0; @<ChainVal : dim = 0 - 1; terms = [];> } ~
+   { :
+     `vMap = local(Map(String, Any), emptyMap);
+     `cMap = local(Map(String, Float64), emptyMap);
+     for `p in ch.terms do
+       (`vs, `c) = p;
+       `n = vs.length;
+       `i = local Nat 0;
+       `iL = { :
+         ({ : i.get >= n; unit } ~
+          { :
+            `face = listConcat(listSlice(vs, 0, i.get), listSlice(vs, i.get + 1, n));
+            `k = simplexKey(face);
+            `delta = ({ : bitAnd(i.get, 1) = 1; 0.0 - c } ~ { : c })(unit);
+            vMap := vMap.get.put(k, face);
+            `prev = ({ : cMap.get.has(k) = Bool.true; cMap.get.get(k) } ~ { : 0.0 })(unit);
+            cMap := cMap.get.put(k, prev + delta);
+            i +:= 1; iL()
+          })(unit)
+       };
+       iL()
+     od;
+     cleanChainAcc(ch.dim - 1, vMap.get, cMap.get)
+   })(unit)
+};
+
+# Discrete cochain pairing ⟨cochain, chain⟩
+`chainPair = { ChainVal`a * ChainVal`b ~>> Float64 :
+  `cMap = local(Map(String, Float64), emptyMap);
+  for `p in a.terms do (`vs, `c) = p; cMap := cMap.get.put(simplexKey(vs), c) od;
+  `acc = local(Float64, 0.0);
+  for `p in b.terms do
+    (`vs, `c) = p; `k = simplexKey(vs);
+    ({ : cMap.get.has(k) = Bool.true; acc := acc.get + cMap.get.get(k) × c } ~ { : unit })(unit)
+  od;
+  acc.get
+};
+
+# Coboundary operator δ^k : C^k -> C^{k+1} on a list of (k+1)-simplices (satisfies δ^{k+1} ∘ δ^k = 0!)
+`coboundary = { List(Any)`higherSimplices * ChainVal`cochain ~>> ChainVal :
+  `vMap = local(Map(String, Any), emptyMap);
+  `cMap = local(Map(String, Float64), emptyMap);
+  for `rawS in higherSimplices do
+    `sigCh = ({ : isChainVal(rawS) = Bool.true; rawS } ~ { : simplex(rawS) })(unit);
+    for `sp in sigCh.terms do
+      (`vs, `sc) = sp;
+      `bd = boundary(@<ChainVal : dim = cochain.dim + 1; terms = [(vs, 1.0)];>);
+      `val = chainPair(cochain, bd);
+      ({ : mathAbs(val) > GA_EPS;
+         `k = simplexKey(vs);
+         vMap := vMap.get.put(k, vs);
+         cMap := cMap.get.put(k, val)
+       } ~ { : unit })(unit)
+    od
+  od;
+  cleanChainAcc(cochain.dim + 1, vMap.get, cMap.get)
+};
+
+`chainToLatex = { ChainVal`ch ~>> String :
+  ({ : ch.terms.length = 0; "0" } ~
+   { :
+     `ps = local List(String) [];
+     for `p in ch.terms do
+       (`vs, `c) = p;
+       `vStr = "[" + simplexKey(vs) + "]";
+       `s = ({ : mathAbs(c - 1.0) <= 0.000000000001; vStr } ~
+             { : mathAbs(c + 1.0) <= 0.000000000001; "-" + vStr } ~
+             { : floatFormat(c) + " " + vStr })(unit);
+       ps := listAppend(ps.get, s)
+     od;
+     strReplace(strJoin(" + ", ps.get), "+ -", "- ")
+   })(unit)
+};
+
+%^export all

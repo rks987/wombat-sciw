@@ -6,8 +6,22 @@
 %^package wombat.sciw.all
 
 %/include rat.wh
+%/include interval.wh
 %/include linalg.wh
+%/include space.wh
 %/include ga.wh
+%/include ga_ext.wh
+%/include ad.wh
+%/include cas.wh
+%/include extcalc.wh
+%/include ode.wh
+%/include usq.wh
+%/include manifold.wh
+%/include cartan.wh
+%/include mesh.wh
+%/include pde.wh
+%/include plot.wh
+%/include curves.wh
 %/include torsor.wh
 %/include sym.wh
 %/include oct_e7.wh

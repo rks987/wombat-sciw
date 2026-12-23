@@ -1,0 +1,691 @@
+# wlib/sciw/curves.wh -- Differential Geometry of Curves & Surfaces, Multilinear Lie Brackets,
+#                        Gauss Link Number, da Rios Vortex Filament, Disk Neumann Eigenmodes
+#                        & NACA Airfoil Geometry (Reproducing Reed viXra:2505.0100!)
+#
+# Built directly on Phase 0-4 foundations: unboxed Float64Array, DualVal AD, `MeshVal` DEC
+# cotangent Laplacian, and C99 `eigSym`!
+
+%^package wombat.sciw.curves
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+%^import wombat.sciw.ad
+%^import wombat.sciw.mesh
+
+`v3Add = { List(Float64)`a * List(Float64)`b ~>> List(Float64) : [a.at(0) + b.at(0), a.at(1) + b.at(1), a.at(2) + b.at(2)] };
+`v3Sub = { List(Float64)`a * List(Float64)`b ~>> List(Float64) : [a.at(0) - b.at(0), a.at(1) - b.at(1), a.at(2) - b.at(2)] };
+`v3Scale = { List(Float64)`a * Float64`s ~>> List(Float64) : [a.at(0) × s, a.at(1) × s, a.at(2) × s] };
+`v3Dot = { List(Float64)`a * List(Float64)`b ~>> Float64 : a.at(0) × b.at(0) + a.at(1) × b.at(1) + a.at(2) × b.at(2) };
+`v3Cross = { List(Float64)`a * List(Float64)`b ~>> List(Float64) :
+  [a.at(1) × b.at(2) - a.at(2) × b.at(1),
+   a.at(2) × b.at(0) - a.at(0) × b.at(2),
+   a.at(0) × b.at(1) - a.at(1) × b.at(0)]
+};
+`v3Norm = { List(Float64)`a ~>> Float64 : mathSqrt(v3Dot(a, a)) };
+`v3Unit = { List(Float64)`a ~>> List(Float64) :
+  `n = v3Norm(a);
+  ({ : n > 0.000000000001; v3Scale(a, floatDiv(1.0, n)) } ~ { : [0.0, 0.0, 0.0] })(unit)
+};
+
+# =========================================================================
+# 1. Plane Curves: Arclength, Speed, Curvature, Frenet Frame & Reconstruction
+# =========================================================================
+
+# Analyze a sampled 2D parametric curve gamma(t) for t in [t0, t1] (nSteps samples)
+`curveGeometry2D = { Any`gammaFn * Any`t0Val * Any`t1Val * Nat`nSteps ~>> Any :
+  `t0 = cfToFloat(t0Val); `t1 = cfToFloat(t1Val);
+  `dt = floatDiv(t1 - t0, intToFloat(nSteps));
+  `ts = local List(Float64) [];
+  `pts = local List(Any) [];
+  `i = local Nat 0;
+  `sL = { :
+    ({ : i.get > nSteps; unit } ~
+     { :
+       `t = t0 + intToFloat(i.get) × dt;
+       `p = gammaFn(t);
+       ts := listAppend(ts.get, t);
+       pts := listAppend(pts.get, [cfToFloat(p.at(0)), cfToFloat(p.at(1))]);
+       i +:= 1; sL()
+     })(unit)
+  };
+  sL();
+  `tL = ts.get; `pL = pts.get; `n = pL.length;
+
+  # Derivatives via central differences on interior, one-sided on endpoints
+  `d1 = local List(Any) [];
+  `d2 = local List(Any) [];
+  `k = local Nat 0;
+  `dL = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       (`dx, `dy) = ({ : k.get = 0;
+                       (floatDiv(pL.at(1).at(0) - pL.at(0).at(0), dt), floatDiv(pL.at(1).at(1) - pL.at(0).at(1), dt))
+                     } ~
+                     { : k.get + 1 = n;
+                       (floatDiv(pL.at(n - 1).at(0) - pL.at(n - 2).at(0), dt), floatDiv(pL.at(n - 1).at(1) - pL.at(n - 2).at(1), dt))
+                     } ~
+                     { :
+                       (floatDiv(pL.at(k.get + 1).at(0) - pL.at(k.get - 1).at(0), 2.0 × dt),
+                        floatDiv(pL.at(k.get + 1).at(1) - pL.at(k.get - 1).at(1), 2.0 × dt))
+                     })(unit);
+       d1 := listAppend(d1.get, [dx, dy]);
+       `idxC = ({ : k.get = 0; 1 } ~ { : k.get + 1 = n; n - 2 } ~ { : k.get })(unit);
+       `d2x = floatDiv(pL.at(idxC + 1).at(0) - 2.0 × pL.at(idxC).at(0) + pL.at(idxC - 1).at(0), dt × dt);
+       `d2y = floatDiv(pL.at(idxC + 1).at(1) - 2.0 × pL.at(idxC).at(1) + pL.at(idxC - 1).at(1), dt × dt);
+       d2 := listAppend(d2.get, [d2x, d2y]);
+       k +:= 1; dL()
+     })(unit)
+  };
+  dL();
+
+  `arcPts = local List(Any) [];
+  `spdPts = local List(Any) [];
+  `curvPts = local List(Any) [];
+  `tVecs = local List(Any) [];
+  `nVecs = local List(Any) [];
+  `sAcc = local(Float64, 0.0);
+  `prevSpd = local(Float64, 0.0);
+  `j = local Nat 0;
+  `jL = { :
+    ({ : j.get >= n; unit } ~
+     { :
+       `vx = d1.get.at(j.get).at(0); `vy = d1.get.at(j.get).at(1);
+       `ax = d2.get.at(j.get).at(0); `ay = d2.get.at(j.get).at(1);
+       `sp = mathSqrt(vx × vx + vy × vy);
+       ({ : j.get > 0; sAcc := sAcc.get + 0.5 × (prevSpd.get + sp) × dt } ~ { : unit })(unit);
+       prevSpd := sp;
+       `kap = ({ : sp > 0.000001; floatDiv(mathAbs(vx × ay - vy × ax), sp × sp × sp) } ~ { : 0.0 })(unit);
+       `tx = ({ : sp > 0.000001; floatDiv(vx, sp) } ~ { : 1.0 })(unit);
+       `ty = ({ : sp > 0.000001; floatDiv(vy, sp) } ~ { : 0.0 })(unit);
+       # Signed principal normal pointing toward center of curvature
+       `sgn = ({ : vx × ay - vy × ax < 0.0; 0.0 - 1.0 } ~ { : 1.0 })(unit);
+       `nx = (0.0 - ty) × sgn; `ny = tx × sgn;
+       arcPts := listAppend(arcPts.get, [tL.at(j.get), sAcc.get]);
+       spdPts := listAppend(spdPts.get, [tL.at(j.get), sp]);
+       curvPts := listAppend(curvPts.get, [tL.at(j.get), kap]);
+       tVecs := listAppend(tVecs.get, [tx, ty]);
+       nVecs := listAppend(nVecs.get, [nx, ny]);
+       j +:= 1; jL()
+     })(unit)
+  };
+  jL();
+  @< :
+    `pts = pL;
+    `arclength = arcPts.get;
+    `totalArclength = sAcc.get;
+    `speed = spdPts.get;
+    `curvature = curvPts.get;
+    `tangents = tVecs.get;
+    `normals = nVecs.get;
+  >
+};
+
+# Reconstruct 2D plane curve from prescribed curvature kappa(t) (Fundamental Theorem of Plane Curves!)
+`planeCurveFromCurvature = { Any`kappaFn * Any`t0Val * Any`t1Val * Nat`nSteps ~>> List(Any) :
+  `t0 = cfToFloat(t0Val); `t1 = cfToFloat(t1Val);
+  `dt = floatDiv(t1 - t0, intToFloat(nSteps));
+  `th = local(Float64, 0.0);
+  `x = local(Float64, 0.0);
+  `y = local(Float64, 0.0);
+  `pts = local List(Any) [[0.0, 0.0]];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= nSteps; unit } ~
+     { :
+       `tm = t0 + (intToFloat(i.get) + 0.5) × dt;
+       `k0 = cfToFloat(kappaFn(t0 + intToFloat(i.get) × dt));
+       `km = cfToFloat(kappaFn(tm));
+       `k1 = cfToFloat(kappaFn(t0 + intToFloat(i.get + 1) × dt));
+       `thMid = th.get + 0.5 × 0.5 × (k0 + km) × dt;
+       `thEnd = th.get + floatDiv(dt, 6.0) × (k0 + 4.0 × km + k1);
+       x := x.get + floatDiv(dt, 6.0) × (mathCos(th.get) + 4.0 × mathCos(thMid) + mathCos(thEnd));
+       y := y.get + floatDiv(dt, 6.0) × (mathSin(th.get) + 4.0 × mathSin(thMid) + mathSin(thEnd));
+       th := thEnd;
+       pts := listAppend(pts.get, [x.get, y.get]);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  pts.get
+};
+
+# Parallel-transported Bishop Frame (T, U, V) along a 3D space curve (Ex 0.76!)
+`bishopFrame3D = { List(Any)`ptsRaw ~>> Any :
+  `n = ptsRaw.length;
+  `pts = local List(List(Float64)) [];
+  for `p in ptsRaw do pts := listAppend(pts.get, [cfToFloat(p.at(0)), cfToFloat(p.at(1)), cfToFloat(p.at(2))]) od;
+  `pL = pts.get;
+
+  # Unit tangents
+  `tL = local List(List(Float64)) [];
+  `i = local Nat 0;
+  `tLoop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `dv = ({ : i.get = 0; v3Sub(pL.at(1), pL.at(0)) } ~
+              { : i.get + 1 = n; v3Sub(pL.at(n - 1), pL.at(n - 2)) } ~
+              { : v3Sub(pL.at(i.get + 1), pL.at(i.get - 1)) })(unit);
+       tL := listAppend(tL.get, v3Unit(dv));
+       i +:= 1; tLoop()
+     })(unit)
+  };
+  tLoop();
+  `tangs = tL.get;
+
+  # Initial normal U0 orthogonal to T0
+  `t0 = tangs.at(0);
+  `ref = ({ : mathAbs(t0.at(2)) < 0.9; [0.0, 0.0, 1.0] } ~ { : [1.0, 0.0, 0.0] })(unit);
+  `u0 = v3Unit(v3Cross(t0, ref));
+  `v0 = v3Cross(t0, u0);
+
+  `uList = local List(List(Float64)) [u0];
+  `vList = local List(List(Float64)) [v0];
+  `uCur = local(List(Float64), u0);
+
+  `k = local Nat 1;
+  `bLoop = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       `ta = tangs.at(k.get - 1);
+       `tb = tangs.at(k.get);
+       `bAxis = v3Cross(ta, tb);
+       `sinA = v3Norm(bAxis);
+       `cosA = v3Dot(ta, tb);
+       `uNext = ({ : sinA < 0.0000000001; uCur.get } ~
+                 { :
+                   `ax = v3Scale(bAxis, floatDiv(1.0, sinA));
+                   # Rodrigues rotation of uCur around ax by angle atan2(sinA, cosA)
+                   `u = uCur.get;
+                   `term1 = v3Scale(u, cosA);
+                   `term2 = v3Scale(v3Cross(ax, u), sinA);
+                   `term3 = v3Scale(ax, v3Dot(ax, u) × (1.0 - cosA));
+                   v3Unit(v3Add(v3Add(term1, term2), term3))
+                 })(unit);
+       `vNext = v3Unit(v3Cross(tb, uNext));
+       uCur := uNext;
+       uList := listAppend(uList.get, uNext);
+       vList := listAppend(vList.get, vNext);
+       k +:= 1; bLoop()
+     })(unit)
+  };
+  bLoop();
+  @< : `pts = pL; `T = tangs; `U = uList.get; `V = vList.get; >
+};
+
+# =========================================================================
+# 2. Parametric 3D Surfaces: Normal Norm, Mean & Gauss Curvatures, Sector Volume
+# =========================================================================
+
+`evalSurfaceDiffGeom = { Any`surfFn * Any`u0V * Any`u1V * Nat`nu * Any`v0V * Any`v1V * Nat`nv ~>> Any :
+  `u0 = cfToFloat(u0V); `u1 = cfToFloat(u1V);
+  `v0 = cfToFloat(v0V); `v1 = cfToFloat(v1V);
+  `du = floatDiv(u1 - u0, intToFloat(nu));
+  `dv = floatDiv(v1 - v0, intToFloat(nv));
+  `eps = 0.0005;
+
+  `ev3 = { Float64`u * Float64`v ~>> List(Float64) :
+    `p = surfFn([u, v]);
+    [cfToFloat(p.at(0)), cfToFloat(p.at(1)), cfToFloat(p.at(2))]
+  };
+
+  `ptsGrid = local List(Any) [];
+  `nNormGrid = local List(Any) [];
+  `unitNormGrid = local List(Any) [];
+  `meanGrid = local List(Any) [];
+  `gaussIGrid = local List(Any) [];
+  `gaussEGrid = local List(Any) [];
+  `gaussSgnGrid = local List(Any) [];
+  `areaAcc = local(Float64, 0.0);
+  `volAcc = local(Float64, 0.0);
+
+  `iu = local Nat 0;
+  `uL = { :
+    ({ : iu.get > nu; unit } ~
+     { :
+       `u = u0 + intToFloat(iu.get) × du;
+       `rPts = local List(Any) [];
+       `rNN = local List(Float64) [];
+       `rUN = local List(Any) [];
+       `rH = local List(Float64) [];
+       `rKi = local List(Float64) [];
+       `rKe = local List(Float64) [];
+       `rSgn = local List(Float64) [];
+       `iv = local Nat 0;
+       `vL = { :
+         ({ : iv.get > nv; unit } ~
+          { :
+            `v = v0 + intToFloat(iv.get) × dv;
+            `p = ev3(u, v);
+            `pUp = ev3(u + eps, v); `pUm = ev3(u - eps, v);
+            `pVp = ev3(u, v + eps); `pVm = ev3(u, v - eps);
+            `pPP = ev3(u + eps, v + eps); `pPM = ev3(u + eps, v - eps);
+            `pMP = ev3(u - eps, v + eps); `pMM = ev3(u - eps, v - eps);
+
+            `gu = v3Scale(v3Sub(pUp, pUm), floatDiv(1.0, 2.0 × eps));
+            `gv = v3Scale(v3Sub(pVp, pVm), floatDiv(1.0, 2.0 × eps));
+            `guu = v3Scale(v3Sub(v3Add(pUp, pUm), v3Scale(p, 2.0)), floatDiv(1.0, eps × eps));
+            `gvv = v3Scale(v3Sub(v3Add(pVp, pVm), v3Scale(p, 2.0)), floatDiv(1.0, eps × eps));
+            `guv = v3Scale(v3Sub(v3Sub(pPP, pPM), v3Sub(pMP, pMM)), floatDiv(1.0, 4.0 × eps × eps));
+
+            `N = v3Cross(gu, gv);
+            `nn = v3Norm(N);
+            `nuV = ({ : nn > 0.00000001; v3Scale(N, floatDiv(1.0, nn)) } ~ { : [0.0, 0.0, 1.0] })(unit);
+
+            # First fundamental form I = [E F; F G], Second fundamental form II = [L M; M N2]
+            `E1 = v3Dot(gu, gu); `F1 = v3Dot(gu, gv); `G1 = v3Dot(gv, gv);
+            `det1 = E1 × G1 - F1 × F1;
+            `L2 = v3Dot(nuV, guu); `M2 = v3Dot(nuV, guv); `N2 = v3Dot(nuV, gvv);
+            `det2 = L2 × N2 - M2 × M2;
+            `Ki = ({ : mathAbs(det1) > 0.0000000001; floatDiv(det2, det1) } ~ { : 0.0 })(unit);
+            `H  = ({ : mathAbs(det1) > 0.0000000001; floatDiv(E1 × N2 - 2.0 × F1 × M2 + G1 × L2, 2.0 × det1) } ~ { : 0.0 })(unit);
+            `Ke = Ki × nn;
+            `sgn = ({ : Ki > 0.01; 1.0 } ~ { : Ki < 0.0 - 0.01; 0.0 - 1.0 } ~ { : 0.0 })(unit);
+
+            # Trapezoidal quadrature weights for area & Reed's Sector Integral volume!
+            `wu = ({ : iu.get = 0; 0.5 } ~ { : iu.get = nu; 0.5 } ~ { : 1.0 })(unit);
+            `wv = ({ : iv.get = 0; 0.5 } ~ { : iv.get = nv; 0.5 } ~ { : 1.0 })(unit);
+            `wt = wu × wv × du × dv;
+            areaAcc := areaAcc.get + wt × nn;
+            volAcc := volAcc.get + floatDiv(wt × v3Dot(p, N), 3.0);
+
+            rPts := listAppend(rPts.get, p);
+            rNN := listAppend(rNN.get, nn);
+            rUN := listAppend(rUN.get, nuV);
+            rH := listAppend(rH.get, H);
+            rKi := listAppend(rKi.get, Ki);
+            rKe := listAppend(rKe.get, Ke);
+            rSgn := listAppend(rSgn.get, sgn);
+            iv +:= 1; vL()
+          })(unit)
+       };
+       vL();
+       ptsGrid := listAppend(ptsGrid.get, rPts.get);
+       nNormGrid := listAppend(nNormGrid.get, rNN.get);
+       unitNormGrid := listAppend(unitNormGrid.get, rUN.get);
+       meanGrid := listAppend(meanGrid.get, rH.get);
+       gaussIGrid := listAppend(gaussIGrid.get, rKi.get);
+       gaussEGrid := listAppend(gaussEGrid.get, rKe.get);
+       gaussSgnGrid := listAppend(gaussSgnGrid.get, rSgn.get);
+       iu +:= 1; uL()
+     })(unit)
+  };
+  uL();
+  @< :
+    `points = ptsGrid.get;
+    `normalNorm = nNormGrid.get;
+    `unitNormals = unitNormGrid.get;
+    `meanCurvature = meanGrid.get;
+    `gaussIntrinsic = gaussIGrid.get;
+    `gaussExtrinsic = gaussEGrid.get;
+    `gaussSign = gaussSgnGrid.get;
+    `surfaceArea = areaAcc.get;
+    `sectorVolume = mathAbs(volAcc.get);
+  >
+};
+
+# Gauss Linking Number via Reed's Sector Integral Formula (Ex 0.65!)
+`gaussLinkNumber = { Any`fFn * Any`gFn * Nat`nSamp ~>> Float64 :
+  `twoPi = 2.0 × 3.14159265358979323846;
+  `dt = floatDiv(twoPi, intToFloat(nSamp));
+  `eps = 0.0005;
+  `fPts = local List(List(Float64)) [];
+  `fDer = local List(List(Float64)) [];
+  `gPts = local List(List(Float64)) [];
+  `gDer = local List(List(Float64)) [];
+  `i = local Nat 0;
+  `sL = { :
+    ({ : i.get >= nSamp; unit } ~
+     { :
+       `t = intToFloat(i.get) × dt;
+       `fp = fFn(t); `fpP = fFn(t + eps); `fpM = fFn(t - eps);
+       `gp = gFn(t); `gpP = gFn(t + eps); `gpM = gFn(t - eps);
+       `f3 = [cfToFloat(fp.at(0)), cfToFloat(fp.at(1)), cfToFloat(fp.at(2))];
+       `fd = v3Scale(v3Sub([cfToFloat(fpP.at(0)), cfToFloat(fpP.at(1)), cfToFloat(fpP.at(2))],
+                           [cfToFloat(fpM.at(0)), cfToFloat(fpM.at(1)), cfToFloat(fpM.at(2))]), floatDiv(1.0, 2.0 × eps));
+       `g3 = [cfToFloat(gp.at(0)), cfToFloat(gp.at(1)), cfToFloat(gp.at(2))];
+       `gd = v3Scale(v3Sub([cfToFloat(gpP.at(0)), cfToFloat(gpP.at(1)), cfToFloat(gpP.at(2))],
+                           [cfToFloat(gpM.at(0)), cfToFloat(gpM.at(1)), cfToFloat(gpM.at(2))]), floatDiv(1.0, 2.0 × eps));
+       fPts := listAppend(fPts.get, f3); fDer := listAppend(fDer.get, fd);
+       gPts := listAppend(gPts.get, g3); gDer := listAppend(gDer.get, gd);
+       i +:= 1; sL()
+     })(unit)
+  };
+  sL();
+  `acc = local(Float64, 0.0);
+  `a = local Nat 0;
+  `aL = { :
+    ({ : a.get >= nSamp; unit } ~
+     { :
+       `fa = fPts.get.at(a.get); `fda = fDer.get.at(a.get);
+       `b = local Nat 0;
+       `bL = { :
+         ({ : b.get >= nSamp; unit } ~
+          { :
+            `diff = v3Sub(gPts.get.at(b.get), fa);
+            `r = v3Norm(diff);
+            `num = v3Dot(diff, v3Cross(fda, gDer.get.at(b.get)));
+            acc := acc.get + floatDiv(num, r × r × r) × dt × dt;
+            b +:= 1; bL()
+          })(unit)
+       };
+       bL();
+       a +:= 1; aL()
+     })(unit)
+  };
+  aL();
+  floatDiv(acc.get, 4.0 × 3.14159265358979323846)
+};
+
+# =========================================================================
+# 3. Multilinear Lie Brackets [X, Y] and Ternary [X, Y, Z] (Reed Theorem 0.58!)
+# =========================================================================
+
+# Directional derivative (X · ∇) Y at point p using central difference (works for any vector field closure!)
+`vecFieldDirDeriv = { Any`xFn * Any`yFn * List(Any)`p ~>> List(Float64) :
+  `n = p.length;
+  `xv = xFn(p);
+  `eps = 0.0001;
+  `pp = local List(Float64) [];
+  `pm = local List(Float64) [];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `pi = cfToFloat(p.at(i.get));
+       `xi = cfToFloat(xv.at(i.get));
+       pp := listAppend(pp.get, pi + eps × xi);
+       pm := listAppend(pm.get, pi - eps × xi);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  `yp = yFn(pp.get); `ym = yFn(pm.get);
+  `out = local List(Float64) [];
+  `j = local Nat 0;
+  `jL = { :
+    ({ : j.get >= n; unit } ~
+     { : out := listAppend(out.get, floatDiv(cfToFloat(yp.at(j.get)) - cfToFloat(ym.at(j.get)), 2.0 × eps)); j +:= 1; jL() })(unit)
+  };
+  jL();
+  out.get
+};
+
+`lieBracket2 = { Any`xFn * Any`yFn * List(Any)`p ~>> List(Float64) :
+  `xy = vecFieldDirDeriv(xFn, yFn, p);
+  `yx = vecFieldDirDeriv(yFn, xFn, p);
+  `out = local List(Float64) [];
+  `i = local Nat 0;
+  `loop = { : ({ : i.get >= xy.length; unit } ~ { : out := listAppend(out.get, xy.at(i.get) - yx.at(i.get)); i +:= 1; loop() })(unit) };
+  loop();
+  out.get
+};
+
+# Ternary Lie bracket (Reed Theorem 0.58): [X, Y, Z] = X([Y, Z]) - Y([X, Z]) + Z([X, Y])
+`lieBracket3 = { Any`xFn * Any`yFn * Any`zFn * List(Any)`p ~>> List(Float64) :
+  `yzFn = { List(Any)`q ~>> List(Float64) : lieBracket2(yFn, zFn, q) };
+  `xzFn = { List(Any)`q ~>> List(Float64) : lieBracket2(xFn, zFn, q) };
+  `xyFn = { List(Any)`q ~>> List(Float64) : lieBracket2(xFn, yFn, q) };
+  `t1 = vecFieldDirDeriv(xFn, yzFn, p);
+  `t2 = vecFieldDirDeriv(yFn, xzFn, p);
+  `t3 = vecFieldDirDeriv(zFn, xyFn, p);
+  `out = local List(Float64) [];
+  `i = local Nat 0;
+  `loop = { : ({ : i.get >= t1.length; unit } ~ { : out := listAppend(out.get, t1.at(i.get) - t2.at(i.get) + t3.at(i.get)); i +:= 1; loop() })(unit) };
+  loop();
+  out.get
+};
+
+# =========================================================================
+# 4. da Rios Binormal Vortex Filament Evolution: d(gamma)/dt = gamma_s x gamma_ss (Ex 0.75!)
+# =========================================================================
+
+`daRiosEvolve = { Any`initCurveFn * Nat`nPts * Any`tEndVal * Nat`nTimeSteps * Nat`saveEvery ~>> List(Any) :
+  `twoPi = 2.0 × 3.14159265358979323846;
+  `ds = floatDiv(twoPi, intToFloat(nPts));
+  `dt = floatDiv(cfToFloat(tEndVal), intToFloat(nTimeSteps));
+
+  `cur = local List(List(Float64)) [];
+  `i = local Nat 0;
+  `initL = { :
+    ({ : i.get >= nPts; unit } ~
+     { :
+       `p = initCurveFn(intToFloat(i.get) × ds);
+       cur := listAppend(cur.get, [cfToFloat(p.at(0)), cfToFloat(p.at(1)), cfToFloat(p.at(2))]);
+       i +:= 1; initL()
+     })(unit)
+  };
+  initL();
+
+  `rhsCurve = { List(List(Float64))`g ~>> List(List(Float64)) :
+    `out = local List(List(Float64)) [];
+    `k = local Nat 0;
+    `kL = { :
+      ({ : k.get >= nPts; unit } ~
+       { :
+         `kp = intMod(k.get + 1, nPts);
+         `km = intMod(k.get + nPts - 1, nPts);
+         `gp = g.at(kp); `gc = g.at(k.get); `gm = g.at(km);
+         `gs  = v3Scale(v3Sub(gp, gm), floatDiv(1.0, 2.0 × ds));
+         `gss = v3Scale(v3Sub(v3Add(gp, gm), v3Scale(gc, 2.0)), floatDiv(1.0, ds × ds));
+         out := listAppend(out.get, v3Cross(gs, gss));
+         k +:= 1; kL()
+       })(unit)
+    };
+    kL();
+    out.get
+  };
+
+  `addScaled = { List(List(Float64))`a * List(List(Float64))`b * Float64`sc ~>> List(List(Float64)) :
+    `out = local List(List(Float64)) [];
+    `k = local Nat 0;
+    `kL = { : ({ : k.get >= nPts; unit } ~ { : out := listAppend(out.get, v3Add(a.at(k.get), v3Scale(b.at(k.get), sc))); k +:= 1; kL() })(unit) };
+    kL();
+    out.get
+  };
+
+  `closeRow = { List(List(Float64))`g ~>> List(Any) : listAppend(g, g.at(0)) };
+
+  `rows = local List(Any) [closeRow(cur.get)];
+  `st = local Nat 0;
+  `sLoop = { :
+    ({ : st.get >= nTimeSteps; unit } ~
+     { :
+       `g0 = cur.get;
+       `k1 = rhsCurve(g0);
+       `k2 = rhsCurve(addScaled(g0, k1, 0.5 × dt));
+       `k3 = rhsCurve(addScaled(g0, k2, 0.5 × dt));
+       `k4 = rhsCurve(addScaled(g0, k3, dt));
+       `gNext = local List(List(Float64)) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= nPts; unit } ~
+          { :
+            `s1 = v3Add(k1.at(j.get), v3Scale(k2.at(j.get), 2.0));
+            `s2 = v3Add(s1, v3Add(v3Scale(k3.at(j.get), 2.0), k4.at(j.get)));
+            gNext := listAppend(gNext.get, v3Add(g0.at(j.get), v3Scale(s2, floatDiv(dt, 6.0))));
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       cur := gNext.get;
+       st +:= 1;
+       ({ : intMod(st.get, saveEvery) = 0; rows := listAppend(rows.get, closeRow(cur.get)) } ~ { : unit })(unit);
+       sLoop()
+     })(unit)
+  };
+  sLoop();
+  rows.get
+};
+
+# =========================================================================
+# 5. Triangulated Unit Disk & Neumann Eigenmodes (-Delta u = lambda u, Ex 0.77!)
+# =========================================================================
+
+`diskMesh = { Nat`nr * Nat`nt * Any`radVal ~>> MeshVal :
+  nr >= 2; nt >= 8;
+  `R = cfToFloat(radVal);
+  `twoPi = 2.0 × 3.14159265358979323846;
+  `verts = local List(Any) [[0.0, 0.0]];
+  `ir = local Nat 1;
+  `rL = { :
+    ({ : ir.get > nr; unit } ~
+     { :
+       `rad = R × floatDiv(intToFloat(ir.get), intToFloat(nr));
+       `it = local Nat 0;
+       `tL = { :
+         ({ : it.get >= nt; unit } ~
+          { :
+            `th = floatDiv(twoPi × intToFloat(it.get), intToFloat(nt));
+            verts := listAppend(verts.get, [rad × mathCos(th), rad × mathSin(th)]);
+            it +:= 1; tL()
+          })(unit)
+       };
+       tL();
+       ir +:= 1; rL()
+     })(unit)
+  };
+  rL();
+
+  `ringIdx = { Nat`r * Nat`t =>> Nat : 1 + (r - 1) × nt + intMod(t, nt) };
+  `faces = local List(Any) [];
+  # Inner fan from center vertex 0 to ring 1
+  `ft0 = local Nat 0;
+  `f0L = { :
+    ({ : ft0.get >= nt; unit } ~
+     { :
+       faces := listAppend(faces.get, [0, ringIdx(1, ft0.get), ringIdx(1, ft0.get + 1)]);
+       ft0 +:= 1; f0L()
+     })(unit)
+  };
+  f0L();
+  # Concentric rings 1..nr-1
+  `fr = local Nat 1;
+  `frL = { :
+    ({ : fr.get >= nr; unit } ~
+     { :
+       `ft = local Nat 0;
+       `ftL = { :
+         ({ : ft.get >= nt; unit } ~
+          { :
+            `v00 = ringIdx(fr.get, ft.get);
+            `v01 = ringIdx(fr.get, ft.get + 1);
+            `v10 = ringIdx(fr.get + 1, ft.get);
+            `v11 = ringIdx(fr.get + 1, ft.get + 1);
+            faces := listAppend(faces.get, [v00, v10, v11]);
+            faces := listAppend(faces.get, [v00, v11, v01]);
+            ft +:= 1; ftL()
+          })(unit)
+       };
+       ftL();
+       fr +:= 1; frL()
+     })(unit)
+  };
+  frL();
+  makeTriMesh("Disk(" + toString(nr) + "x" + toString(nt) + ")", verts.get, faces.get)
+};
+
+# Generalized Neumann Eigenmodes: L0 u = lambda M0 u via symmetric M0^{-1/2} L0 M0^{-1/2} (`eigSym`)!
+`diskNeumannEigenmodes = { MeshVal`m ~>> Any :
+  `n = m.vertices.length;
+  `L0dense = asF64Arr(sparseToDense(decLaplacian0(m)).data);
+  `s0 = m.star0;
+  `invSqrtM = local(Any, f64New(n, 0.0));
+  `i0 = local Nat 0;
+  `mL = { : ({ : i0.get >= n; unit } ~ { : invSqrtM := f64Set(invSqrtM.get, i0.get, floatDiv(1.0, mathSqrt(f64Get(s0, i0.get)))); i0 +:= 1; mL() })(unit) };
+  mL();
+  `im = invSqrtM.get;
+  `Asym = local(Any, f64New(n × n, 0.0));
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get >= n; unit } ~
+     { :
+       `ir = f64Get(im, r.get);
+       `c = local Nat 0;
+       `cL = { :
+         ({ : c.get >= n; unit } ~
+          { :
+            `v = ir × f64Get(L0dense, r.get × n + c.get) × f64Get(im, c.get);
+            Asym := f64Set(Asym.get, r.get × n + c.get, v);
+            c +:= 1; cL()
+          })(unit)
+       };
+       cL();
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  (`evals, `evecs) = eigSym(@<TensorVal : shape = [n, n]; variance = ["up", "down"]; data = Asym.get;>);
+  `evD = asF64Arr(evecs.data);
+  `modes = local List(TensorVal) [];
+  `k = local Nat 0;
+  `kL = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       `modeArr = local(Any, f64New(n, 0.0));
+       `maxAbs = local(Float64, 0.000001);
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            `uv = f64Get(evD, j.get × n + k.get) × f64Get(im, j.get);
+            ({ : mathAbs(uv) > maxAbs.get; maxAbs := mathAbs(uv) } ~ { : unit })(unit);
+            modeArr := f64Set(modeArr.get, j.get, uv);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       modes := listAppend(modes.get, @<TensorVal : shape = [n]; variance = ["up"]; data = f64Scale(modeArr.get, floatDiv(1.0, maxAbs.get));>);
+       k +:= 1; kL()
+     })(unit)
+  };
+  kL();
+  @< : `eigenvalues = evals; `modes = modes.get; >
+};
+
+# =========================================================================
+# 6. NACA 4-Digit Airfoil Polygon (NACA 6511, Ex 0.78!)
+# =========================================================================
+
+`naca4Airfoil = { Any`mVal * Any`pVal * Any`tVal * Nat`nHalf ~>> List(Any) :
+  `m = cfToFloat(mVal); `p = cfToFloat(pVal); `t = cfToFloat(tVal);
+  `piV = 3.14159265358979323846;
+  `upper = local List(Any) [];
+  `lower = local List(Any) [];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get > nHalf; unit } ~
+     { :
+       # Cosine spacing for crisp leading-edge resolution
+       `beta = floatDiv(piV × intToFloat(i.get), intToFloat(nHalf));
+       `x = 0.5 × (1.0 - mathCos(beta));
+       `yt = 5.0 × t × (0.2969 × mathSqrt(x) - 0.1260 × x - 0.3516 × x × x + 0.2843 × x × x × x - 0.1015 × x × x × x × x);
+       (`yc, `dyc) = ({ : x < p;
+                        (floatDiv(m, p × p) × (2.0 × p × x - x × x),
+                         floatDiv(2.0 × m, p × p) × (p - x))
+                      } ~
+                      { :
+                        (floatDiv(m, (1.0 - p) × (1.0 - p)) × ((1.0 - 2.0 × p) + 2.0 × p × x - x × x),
+                         floatDiv(2.0 × m, (1.0 - p) × (1.0 - p)) × (p - x))
+                      })(unit);
+       `th = mathAtan(dyc);
+       upper := listAppend(upper.get, [x - yt × mathSin(th), yc + yt × mathCos(th)]);
+       lower := listAppend(lower.get, [x + yt × mathSin(th), yc - yt × mathCos(th)]);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  # Closed polygon: upper from trailing edge -> leading edge, then lower back -> trailing edge
+  `poly = local List(Any) [];
+  `j = local(Int, upper.get.length - 1);
+  `uL = { : ({ : j.get < 0; unit } ~ { : poly := listAppend(poly.get, upper.get.at(j.get)); j := j.get - 1; uL() })(unit) };
+  uL();
+  `k = local Nat 1;
+  `lL = { : ({ : k.get >= lower.get.length; unit } ~ { : poly := listAppend(poly.get, lower.get.at(k.get)); k +:= 1; lL() })(unit) };
+  lL();
+  poly.get
+};
+
+%^export all

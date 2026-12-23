@@ -1,0 +1,985 @@
+# wlib/sciw/plot.wh -- Pure-Wombat4 Publication-Grade 2D & 3D Vector SVG Scientific Plotting Engine
+#
+# Zero Python, zero external plotting libraries! Renders crisp infinite-resolution vector SVG
+# figures both standalone (`savePlot`) and directly inside Literate Wombat PDFs (`#% @figure`):
+#   - 2D: multi-series `plotLines2D`, curve + moving-frame arrows `plotCurveWithArrows2D`,
+#         bidirectional RK4 `plotStream2D` (with arrowheads & obstacle masking), `plotMesh2D`
+#   - 3D: Painter's-algorithm depth-sorted (C99 O(N log N) `sortIntPairs`) Lambert-shaded
+#         triangle meshes (`plotMesh3D`), wireframes (`plotWireframe3D`), 3D curves (`plotLines3D`),
+#         3D RK4 streamlines (`plotStream3D`), tangent-space manifold streamlines (`plotSurfaceStream3D`),
+#         and general composable multi-layer 3D scenes (`plotScene3D`)
+#   - Layout: `plotGrid` for multi-panel publication figures with Viridis / Coolwarm / Plasma / Gray colormaps
+
+%^package wombat.sciw.plot
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.map
+%^import wombat.std.math
+%^import wombat.std.io
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+%^import wombat.sciw.mesh
+
+`PlotVal = < :
+  `width : Float64;
+  `height : Float64;
+  `svg : String;
+  `inner : String;      # SVG content without outer <svg> wrapper (for fast plotGrid composition!)
+>;
+
+`isPlotVal = { Any`x =>> Bool : valTag(x) == "struct:PlotVal" };
+
+`makePlot = { Float64`w * Float64`h * String`inner ~>> PlotVal :
+  `hdr = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 "
+         + floatFormat(w) + " " + floatFormat(h) + "\" width=\""
+         + floatFormat(w) + "\" height=\"" + floatFormat(h) + "\">\n"
+         + "<rect width=\"100%\" height=\"100%\" fill=\"white\"/>\n";
+  @<PlotVal : width = w; height = h; svg = hdr + inner + "\n</svg>"; inner = inner;>
+};
+
+`savePlot = { String`path * PlotVal`p ~>> Unit :
+  writeFile(path, p.svg);
+  unit
+};
+
+# Compact SVG number formatting (2 decimal places -> crisp & small SVG!)
+`svgF = { Float64`x ~>> String :
+  `r = floatDiv(mathRound(x × 100.0), 100.0);
+  floatFormat(r)
+};
+
+`svgTickF = { Float64`x ~>> String :
+  ({ : mathAbs(x) < 0.000001; "0" } ~
+   { :
+     `r = floatDiv(mathRound(x × 100.0), 100.0);
+     floatFormat(r)
+   })(unit)
+};
+
+`svgEsc = { String`s ~>> String :
+  strReplace(strReplace(strReplace(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+};
+
+`clamp01 = { Float64`t =>> Float64 :
+  ({ : t < 0.0; 0.0 } ~ { : t > 1.0; 1.0 } ~ { : t })(unit)
+};
+
+`rgbStr = { Float64`r * Float64`g * Float64`b ~>> String :
+  `ri = floatToInt(mathRound(clamp01(r) × 255.0));
+  `gi = floatToInt(mathRound(clamp01(g) × 255.0));
+  `bi = floatToInt(mathRound(clamp01(b) × 255.0));
+  "rgb(" + toString(ri) + "," + toString(gi) + "," + toString(bi) + ")"
+};
+
+# Scientific colormaps: "viridis", "coolwarm", "plasma", "gray"
+`colormapRGB = { String`cmap * Float64`tIn ~>> (Float64 * Float64 * Float64) :
+  `t = clamp01(tIn);
+  ({ : cmap = "gray";
+     `g = 0.18 + 0.72 × t;
+     (g, g, g)
+   } ~
+   { : cmap = "coolwarm";
+     ({ : t < 0.5;
+        `s = t × 2.0;
+        (0.23 + 0.67 × s, 0.30 + 0.60 × s, 0.75 + 0.17 × s)
+      } ~
+      { :
+        `s = (t - 0.5) × 2.0;
+        (0.90 - 0.19 × s, 0.90 - 0.74 × s, 0.92 - 0.75 × s)
+      })(unit)
+   } ~
+   { : cmap = "plasma";
+     ({ : t < 0.5;
+        `s = t × 2.0;
+        (0.05 + 0.75 × s, 0.03 + 0.25 × s, 0.53 + 0.05 × s)
+      } ~
+      { :
+        `s = (t - 0.5) × 2.0;
+        (0.80 + 0.15 × s, 0.28 + 0.69 × s, 0.58 - 0.44 × s)
+      })(unit)
+   } ~
+   { : # default: viridis
+     ({ : t < 0.3333;
+        `s = t × 3.0;
+        (0.27 - 0.08 × s, 0.01 + 0.36 × s, 0.33 + 0.22 × s)
+      } ~
+      { : t < 0.6667;
+        `s = (t - 0.3333) × 3.0;
+        (0.19 + 0.08 × s, 0.37 + 0.28 × s, 0.55 - 0.12 × s)
+      } ~
+      { :
+        `s = (t - 0.6667) × 3.0;
+        (0.27 + 0.72 × s, 0.65 + 0.26 × s, 0.43 - 0.28 × s)
+      })(unit)
+   })(unit)
+};
+
+# Multi-panel SVG grid composition
+`plotGrid = { List(PlotVal)`plots * Nat`ncols ~>> PlotVal :
+  `n = plots.length;
+  n > 0;
+  `cw = plots.at(0).width;
+  `ch = plots.at(0).height;
+  `nrows = (n + ncols - 1 - intMod(n + ncols - 1, ncols)) / ncols;
+  `totW = cw × intToFloat(ncols);
+  `totH = ch × intToFloat(nrows);
+  `parts = local List(String) [];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `p = plots.at(i.get);
+       `col = intMod(i.get, ncols);
+       `row = (i.get - col) / ncols;
+       `tx = cw × intToFloat(col);
+       `ty = ch × intToFloat(row);
+       `sx = floatDiv(cw, p.width);
+       `sy = floatDiv(ch, p.height);
+       parts := listAppend(parts.get,
+         "<g transform=\"translate(" + svgF(tx) + "," + svgF(ty) + ") scale(" + svgF(sx) + "," + svgF(sy) + ")\">\n"
+         + p.inner + "\n</g>");
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  makePlot(totW, totH, strJoin("\n", parts.get))
+};
+
+# =========================================================================
+# 1. 2D Plotting Engine: Axes, Multi-Series Lines, Arrows, Streamplots, Meshes
+# =========================================================================
+
+`drawAxes2D = { Float64`w * Float64`h * Float64`padL * Float64`padR * Float64`padT * Float64`padB * Float64`xMin * Float64`xMax * Float64`yMin * Float64`yMax * String`title ~>> String :
+  `pw = w - padL - padR;
+  `ph = h - padT - padB;
+  `parts = local List(String) [];
+  # Title
+  ({ : title.length > 0;
+     parts := listAppend(parts.get,
+       "<text x=\"" + svgF(padL + 0.5 × pw) + "\" y=\"" + svgF(padT - 8.0)
+       + "\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"11\" font-weight=\"bold\" fill=\"#111\">"
+       + svgEsc(title) + "</text>")
+   } ~ { : unit })(unit);
+  # Gridlines + 5 ticks along X and Y
+  `k = local Nat 0;
+  `tL = { :
+    ({ : k.get > 4; unit } ~
+     { :
+       `f = floatDiv(intToFloat(k.get), 4.0);
+       `px = padL + f × pw;
+       `py = padT + (1.0 - f) × ph;
+       `xv = xMin + f × (xMax - xMin);
+       `yv = yMin + f × (yMax - yMin);
+       parts := listAppend(parts.get,
+         "<line x1=\"" + svgF(px) + "\" y1=\"" + svgF(padT) + "\" x2=\"" + svgF(px) + "\" y2=\"" + svgF(padT + ph) + "\" stroke=\"#e6e6e6\" stroke-width=\"0.7\"/>");
+       parts := listAppend(parts.get,
+         "<line x1=\"" + svgF(padL) + "\" y1=\"" + svgF(py) + "\" x2=\"" + svgF(padL + pw) + "\" y2=\"" + svgF(py) + "\" stroke=\"#e6e6e6\" stroke-width=\"0.7\"/>");
+       parts := listAppend(parts.get,
+         "<text x=\"" + svgF(px) + "\" y=\"" + svgF(padT + ph + 13.0) + "\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"#333\">" + svgTickF(xv) + "</text>");
+       parts := listAppend(parts.get,
+         "<text x=\"" + svgF(padL - 5.0) + "\" y=\"" + svgF(py + 3.0) + "\" text-anchor=\"end\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"#333\">" + svgTickF(yv) + "</text>");
+       k +:= 1; tL()
+     })(unit)
+  };
+  tL();
+  # Border box
+  parts := listAppend(parts.get,
+    "<rect x=\"" + svgF(padL) + "\" y=\"" + svgF(padT) + "\" width=\"" + svgF(pw) + "\" height=\"" + svgF(ph) + "\" fill=\"none\" stroke=\"#222\" stroke-width=\"1\"/>");
+  strJoin("\n", parts.get)
+};
+
+`svgArrowHead2D = { Float64`x * Float64`y * Float64`ux * Float64`uy * Float64`sz * String`col ~>> String :
+  `bx = x - sz × ux; `by = y - sz × uy;
+  `px = 0.0 - uy; `py = ux;
+  `x1 = bx + 0.45 × sz × px; `y1 = by + 0.45 × sz × py;
+  `x2 = bx - 0.45 × sz × px; `y2 = by - 0.45 × sz × py;
+  "<polygon points=\"" + svgF(x) + "," + svgF(y) + " " + svgF(x1) + "," + svgF(y1) + " " + svgF(x2) + "," + svgF(y2) + "\" fill=\"" + col + "\"/>"
+};
+
+# Multi-series 2D line plot: seriesList = list of (pts : List([x, y]), color : String, strokeW : Float64)
+`plotLines2D = { List(Any)`seriesList * String`title * Any`wVal * Any`hVal ~>> PlotVal :
+  `w = cfToFloat(wVal); `h = cfToFloat(hVal);
+  `padL = 38.0; `padR = 12.0; `padT = 24.0; `padB = 24.0;
+  `pw = w - padL - padR; `ph = h - padT - padB;
+
+  `xMin = local(Float64, 1000000000.0); `xMax = local(Float64, 0.0 - 1000000000.0);
+  `yMin = local(Float64, 1000000000.0); `yMax = local(Float64, 0.0 - 1000000000.0);
+  for `ser in seriesList do
+    (`pts, `col, `sw) = ser;
+    for `pt in pts do
+      `x = cfToFloat(pt.at(0)); `y = cfToFloat(pt.at(1));
+      ({ : x < xMin.get; xMin := x } ~ { : unit })(unit);
+      ({ : x > xMax.get; xMax := x } ~ { : unit })(unit);
+      ({ : y < yMin.get; yMin := y } ~ { : unit })(unit);
+      ({ : y > yMax.get; yMax := y } ~ { : unit })(unit)
+    od
+  od;
+  `dx = ({ : xMax.get - xMin.get < 0.000001; 1.0 } ~ { : xMax.get - xMin.get })(unit);
+  `dy = ({ : yMax.get - yMin.get < 0.000001; 1.0 } ~ { : yMax.get - yMin.get })(unit);
+  `x0 = xMin.get - 0.05 × dx; `x1 = xMax.get + 0.05 × dx;
+  `y0 = yMin.get - 0.05 × dy; `y1 = yMax.get + 0.05 × dy;
+
+  `mapX = { Float64`x ~>> Float64 : padL + floatDiv(x - x0, x1 - x0) × pw };
+  `mapY = { Float64`y ~>> Float64 : padT + (1.0 - floatDiv(y - y0, y1 - y0)) × ph };
+
+  `parts = local List(String) [drawAxes2D(w, h, padL, padR, padT, padB, x0, x1, y0, y1, title)];
+  for `ser in seriesList do
+    (`pts, `col, `sw) = ser;
+    `pStrs = local List(String) [];
+    for `pt in pts do
+      pStrs := listAppend(pStrs.get, svgF(mapX(cfToFloat(pt.at(0)))) + "," + svgF(mapY(cfToFloat(pt.at(1)))))
+    od;
+    parts := listAppend(parts.get,
+      "<polyline fill=\"none\" stroke=\"" + col + "\" stroke-width=\"" + svgF(cfToFloat(sw)) + "\" points=\"" + strJoin(" ", pStrs.get) + "\"/>")
+  od;
+  makePlot(w, h, strJoin("\n", parts.get))
+};
+
+# 2D Curve + Frenet Moving Frame Arrows (Ex 0.49!): arrows = list of (x, y, dx, dy, color)
+`plotCurveWithArrows2D = { List(Any)`pts * List(Any)`arrows * String`title * Any`wVal * Any`hVal ~>> PlotVal :
+  `w = cfToFloat(wVal); `h = cfToFloat(hVal);
+  `padL = 38.0; `padR = 12.0; `padT = 24.0; `padB = 24.0;
+  `pw = w - padL - padR; `ph = h - padT - padB;
+
+  `xMin = local(Float64, 1000000000.0); `xMax = local(Float64, 0.0 - 1000000000.0);
+  `yMin = local(Float64, 1000000000.0); `yMax = local(Float64, 0.0 - 1000000000.0);
+  for `pt in pts do
+    `x = cfToFloat(pt.at(0)); `y = cfToFloat(pt.at(1));
+    ({ : x < xMin.get; xMin := x } ~ { : unit })(unit);
+    ({ : x > xMax.get; xMax := x } ~ { : unit })(unit);
+    ({ : y < yMin.get; yMin := y } ~ { : unit })(unit);
+    ({ : y > yMax.get; yMax := y } ~ { : unit })(unit)
+  od;
+  `dx = ({ : xMax.get - xMin.get < 0.000001; 1.0 } ~ { : xMax.get - xMin.get })(unit);
+  `dy = ({ : yMax.get - yMin.get < 0.000001; 1.0 } ~ { : yMax.get - yMin.get })(unit);
+  `x0 = xMin.get - 0.12 × dx; `x1 = xMax.get + 0.12 × dx;
+  `y0 = yMin.get - 0.12 × dy; `y1 = yMax.get + 0.12 × dy;
+
+  `mapX = { Float64`x ~>> Float64 : padL + floatDiv(x - x0, x1 - x0) × pw };
+  `mapY = { Float64`y ~>> Float64 : padT + (1.0 - floatDiv(y - y0, y1 - y0)) × ph };
+
+  `parts = local List(String) [drawAxes2D(w, h, padL, padR, padT, padB, x0, x1, y0, y1, title)];
+  `pStrs = local List(String) [];
+  for `pt in pts do
+    pStrs := listAppend(pStrs.get, svgF(mapX(cfToFloat(pt.at(0)))) + "," + svgF(mapY(cfToFloat(pt.at(1)))))
+  od;
+  parts := listAppend(parts.get, "<polyline fill=\"none\" stroke=\"#1f4e79\" stroke-width=\"1.6\" points=\"" + strJoin(" ", pStrs.get) + "\"/>");
+
+  for `ar in arrows do
+    (`ax, `ay, `adx, `ady, `col) = ar;
+    `px0 = mapX(cfToFloat(ax)); `py0 = mapY(cfToFloat(ay));
+    `px1 = mapX(cfToFloat(ax) + cfToFloat(adx)); `py1 = mapY(cfToFloat(ay) + cfToFloat(ady));
+    `vx = px1 - px0; `vy = py1 - py0;
+    `vl = mathSqrt(vx × vx + vy × vy);
+    ({ : vl > 0.5;
+       parts := listAppend(parts.get,
+         "<line x1=\"" + svgF(px0) + "\" y1=\"" + svgF(py0) + "\" x2=\"" + svgF(px1) + "\" y2=\"" + svgF(py1)
+         + "\" stroke=\"" + col + "\" stroke-width=\"1.0\"/>");
+       parts := listAppend(parts.get, svgArrowHead2D(px1, py1, floatDiv(vx, vl), floatDiv(vy, vl), 4.0, col))
+     } ~ { : unit })(unit)
+  od;
+  makePlot(w, h, strJoin("\n", parts.get))
+};
+
+# 2D Bidirectional RK4 Streamplot with Directional Arrowheads & Optional Solid Obstacle Polygon!
+`plotStream2D = { Any`vfFn * Any`xMinV * Any`xMaxV * Any`yMinV * Any`yMaxV * Nat`nGrid * Any`obstaclePts * String`title * Any`wVal * Any`hVal ~>> PlotVal :
+  `w = cfToFloat(wVal); `h = cfToFloat(hVal);
+  `xMin = cfToFloat(xMinV); `xMax = cfToFloat(xMaxV);
+  `yMin = cfToFloat(yMinV); `yMax = cfToFloat(yMaxV);
+  `padL = 34.0; `padR = 10.0; `padT = 22.0; `padB = 22.0;
+  `pw = w - padL - padR; `ph = h - padT - padB;
+  `rx = xMax - xMin; `ry = yMax - yMin;
+  `ds = 0.018 × ({ : rx < ry; rx } ~ { : ry })(unit);
+
+  `mapX = { Float64`x ~>> Float64 : padL + floatDiv(x - xMin, rx) × pw };
+  `mapY = { Float64`y ~>> Float64 : padT + (1.0 - floatDiv(y - yMin, ry)) × ph };
+
+  `inBox = { Float64`x * Float64`y =>> Bool :
+    ({ : x >= xMin; x <= xMax; y >= yMin; y <= yMax; Bool.true } ~ { : Bool.false })(unit)
+  };
+
+  `normDir = { Float64`x * Float64`y ~>> (Bool * Float64 * Float64 * Float64) :
+    `v = vfFn([x, y]);
+    `vx = cfToFloat(v.at(0)); `vy = cfToFloat(v.at(1));
+    `sp = mathSqrt(vx × vx + vy × vy);
+    ({ : sp < 0.000001; (Bool.false, 0.0, 0.0, 0.0) } ~
+     { : (Bool.true, floatDiv(vx, sp), floatDiv(vy, sp), sp) })(unit)
+  };
+
+  `rkStep = { Float64`x * Float64`y * Float64`hStep ~>> (Bool * Float64 * Float64 * Float64) :
+    (`ok1, `k1x, `k1y, `sp1) = normDir(x, y);
+    ({ : ok1 = Bool.false; (Bool.false, x, y, 0.0) } ~
+     { :
+       (`ok2, `k2x, `k2y, `sp2) = normDir(x + 0.5 × hStep × k1x, y + 0.5 × hStep × k1y);
+       ({ : ok2 = Bool.false; (Bool.false, x, y, 0.0) } ~
+        { :
+          `nx = x + hStep × k2x; `ny = y + hStep × k2y;
+          (Bool.true, nx, ny, sp1)
+        })(unit)
+     })(unit)
+  };
+
+  `parts = local List(String) [drawAxes2D(w, h, padL, padR, padT, padB, xMin, xMax, yMin, yMax, title)];
+  # Estimate speed scale for Viridis coloring
+  `spMax = local(Float64, 0.001);
+  `traceStream = { Float64`sx * Float64`sy * Float64`dirSgn * Nat`maxSteps ~>> List(Any) :
+    `pts = local List(Any) [];
+    `cx = local(Float64, sx); `cy = local(Float64, sy);
+    `st = local Nat 0;
+    `sL = { :
+      ({ : st.get >= maxSteps; unit } ~
+       { :
+         (`ok, `nx, `ny, `sp) = rkStep(cx.get, cy.get, dirSgn × ds);
+         ({ : ok = Bool.false; unit } ~
+          { : inBox(nx, ny) = Bool.false; unit } ~
+          { :
+            ({ : sp > spMax.get; spMax := sp } ~ { : unit })(unit);
+            pts := listAppend(pts.get, (nx, ny, sp));
+            cx := nx; cy := ny;
+            st +:= 1; sL()
+          })(unit)
+       })(unit)
+    };
+    sL();
+    pts.get
+  };
+
+  `allStreams = local List(Any) [];
+  `iy = local Nat 0;
+  `yL = { :
+    ({ : iy.get >= nGrid; unit } ~
+     { :
+       `sy = yMin + floatDiv(intToFloat(iy.get) + 0.5, intToFloat(nGrid)) × ry;
+       `ix = local Nat 0;
+       `xL = { :
+         ({ : ix.get >= nGrid; unit } ~
+          { :
+            `sx = xMin + floatDiv(intToFloat(ix.get) + 0.5, intToFloat(nGrid)) × rx;
+            `fwd = traceStream(sx, sy, 1.0, 22);
+            `bwd = traceStream(sx, sy, 0.0 - 1.0, 22);
+            # Reverse bwd + seed + fwd
+            `full = local List(Any) [];
+            `bi = local(Int, bwd.length - 1);
+            `bL = { : ({ : bi.get < 0; unit } ~ { : full := listAppend(full.get, bwd.at(bi.get)); bi := bi.get - 1; bL() })(unit) };
+            bL();
+            (`ok0, `u0x, `u0y, `sp0) = normDir(sx, sy);
+            ({ : ok0 = Bool.true; full := listAppend(full.get, (sx, sy, sp0)) } ~ { : unit })(unit);
+            for `fp in fwd do full := listAppend(full.get, fp) od;
+            ({ : full.get.length >= 4; allStreams := listAppend(allStreams.get, full.get) } ~ { : unit })(unit);
+            ix +:= 1; xL()
+          })(unit)
+       };
+       xL();
+       iy +:= 1; yL()
+     })(unit)
+  };
+  yL();
+
+  for `stPts in allStreams.get do
+    `midIdx = bitShr(stPts.length, 1);
+    (`mx, `my, `msp) = stPts.at(midIdx);
+    (`r, `g, `b) = colormapRGB("viridis", clamp01(floatDiv(msp, spMax.get)));
+    `col = rgbStr(r × 0.85, g × 0.85, b × 0.85);
+    `pStrs = local List(String) [];
+    for `pt in stPts do
+      (`px, `py, `psp) = pt;
+      pStrs := listAppend(pStrs.get, svgF(mapX(px)) + "," + svgF(mapY(py)))
+    od;
+    parts := listAppend(parts.get,
+      "<polyline fill=\"none\" stroke=\"" + col + "\" stroke-width=\"0.9\" opacity=\"0.85\" points=\"" + strJoin(" ", pStrs.get) + "\"/>");
+    # Arrowhead at midpoint along flow direction
+    ({ : midIdx + 1 < stPts.length;
+       (`ax0, `ay0, `s0) = stPts.at(midIdx);
+       (`ax1, `ay1, `s1) = stPts.at(midIdx + 1);
+       `sx0 = mapX(ax0); `sy0 = mapY(ay0);
+       `sx1 = mapX(ax1); `sy1 = mapY(ay1);
+       `dvx = sx1 - sx0; `dvy = sy1 - sy0;
+       `dvl = mathSqrt(dvx × dvx + dvy × dvy);
+       ({ : dvl > 0.1;
+          parts := listAppend(parts.get, svgArrowHead2D(sx1, sy1, floatDiv(dvx, dvl), floatDiv(dvy, dvl), 4.2, col))
+        } ~ { : unit })(unit)
+     } ~ { : unit })(unit)
+  od;
+
+  # Optional solid obstacle polygon (e.g. NACA 6511 airfoil!)
+  ({ : obstaclePts.length >= 3;
+     `oStrs = local List(String) [];
+     for `op in obstaclePts do
+       oStrs := listAppend(oStrs.get, svgF(mapX(cfToFloat(op.at(0)))) + "," + svgF(mapY(cfToFloat(op.at(1)))))
+     od;
+     parts := listAppend(parts.get,
+       "<polygon points=\"" + strJoin(" ", oStrs.get) + "\" fill=\"white\" stroke=\"#111\" stroke-width=\"1.2\"/>")
+   } ~ { : unit })(unit);
+
+  makePlot(w, h, strJoin("\n", parts.get))
+};
+
+# 2D Triangulated Mesh Plot (wireframe and/or per-vertex scalar field heatmap)
+`plotMesh2D = { MeshVal`m * Any`valsOpt * String`cmap * Bool`showWire * Any`obstaclePts * String`title * Any`wVal * Any`hVal ~>> PlotVal :
+  `w = cfToFloat(wVal); `h = cfToFloat(hVal);
+  `padL = 34.0; `padR = 10.0; `padT = 22.0; `padB = 22.0;
+  `pw = w - padL - padR; `ph = h - padT - padB;
+  `xMin = local(Float64, 1000000000.0); `xMax = local(Float64, 0.0 - 1000000000.0);
+  `yMin = local(Float64, 1000000000.0); `yMax = local(Float64, 0.0 - 1000000000.0);
+  for `v in m.vertices do
+    `x = v.at(0); `y = v.at(1);
+    ({ : x < xMin.get; xMin := x } ~ { : unit })(unit);
+    ({ : x > xMax.get; xMax := x } ~ { : unit })(unit);
+    ({ : y < yMin.get; yMin := y } ~ { : unit })(unit);
+    ({ : y > yMax.get; yMax := y } ~ { : unit })(unit)
+  od;
+  `mapX = { Float64`x ~>> Float64 : padL + floatDiv(x - xMin.get, xMax.get - xMin.get) × pw };
+  `mapY = { Float64`y ~>> Float64 : padT + (1.0 - floatDiv(y - yMin.get, yMax.get - yMin.get)) × ph };
+
+  `hasVals = isTensorVal(valsOpt);
+  `vMin = local(Float64, 1000000000.0); `vMax = local(Float64, 0.0 - 1000000000.0);
+  ({ : hasVals = Bool.true;
+     `vd = asF64Arr(valsOpt.data);
+     `vi = local Nat 0;
+     `vL = { :
+       ({ : vi.get >= vd.length; unit } ~
+        { :
+          `vv = f64Get(vd, vi.get);
+          ({ : vv < vMin.get; vMin := vv } ~ { : unit })(unit);
+          ({ : vv > vMax.get; vMax := vv } ~ { : unit })(unit);
+          vi +:= 1; vL()
+        })(unit)
+     };
+     vL()
+   } ~ { : unit })(unit);
+  `vSpan = ({ : vMax.get - vMin.get < 0.000001; 1.0 } ~ { : vMax.get - vMin.get })(unit);
+
+  `parts = local List(String) [drawAxes2D(w, h, padL, padR, padT, padB, xMin.get, xMax.get, yMin.get, yMax.get, title)];
+  for `tri in m.faces do
+    `i0 = tri.at(0); `i1 = tri.at(1); `i2 = tri.at(2);
+    `p0 = m.vertices.at(i0); `p1 = m.vertices.at(i1); `p2 = m.vertices.at(i2);
+    `ptsS = svgF(mapX(p0.at(0))) + "," + svgF(mapY(p0.at(1))) + " "
+          + svgF(mapX(p1.at(0))) + "," + svgF(mapY(p1.at(1))) + " "
+          + svgF(mapX(p2.at(0))) + "," + svgF(mapY(p2.at(1)));
+    `fillCol = ({ : hasVals = Bool.true;
+                  `vd = asF64Arr(valsOpt.data);
+                  `avg = floatDiv(f64Get(vd, i0) + f64Get(vd, i1) + f64Get(vd, i2), 3.0);
+                  (`r, `g, `b) = colormapRGB(cmap, floatDiv(avg - vMin.get, vSpan));
+                  rgbStr(r, g, b)
+                } ~ { : "none" })(unit);
+    `strokeAttr = ({ : showWire = Bool.true; " stroke=\"#222\" stroke-width=\"0.45\"" } ~
+                   { : " stroke=\"" + fillCol + "\" stroke-width=\"0.4\"" })(unit);
+    parts := listAppend(parts.get, "<polygon points=\"" + ptsS + "\" fill=\"" + fillCol + "\"" + strokeAttr + "/>")
+  od;
+  ({ : obstaclePts.length >= 3;
+     `oStrs = local List(String) [];
+     for `op in obstaclePts do
+       oStrs := listAppend(oStrs.get, svgF(mapX(cfToFloat(op.at(0)))) + "," + svgF(mapY(cfToFloat(op.at(1)))))
+     od;
+     parts := listAppend(parts.get,
+       "<polygon points=\"" + strJoin(" ", oStrs.get) + "\" fill=\"white\" stroke=\"#111\" stroke-width=\"1.2\"/>")
+   } ~ { : unit })(unit);
+  makePlot(w, h, strJoin("\n", parts.get))
+};
+
+# =========================================================================
+# 2. 3D Vector Projection, Lambert Shading & Depth-Sorted Scene Renderer
+# =========================================================================
+
+# Primitive constructors for composable `plotScene3D`:
+#   primTri3D(p0, p1, p2, val, cmap, wireBool)
+#   primSeg3D(p0, p1, color, width)
+#   primArrow3D(p0, p1, color, width)
+
+`primTri3D = { List(Any)`p0 * List(Any)`p1 * List(Any)`p2 * Any`val * String`cmap * Bool`wire ~>> Any :
+  ("tri",
+   [cfToFloat(p0.at(0)), cfToFloat(p0.at(1)), cfToFloat(p0.at(2))],
+   [cfToFloat(p1.at(0)), cfToFloat(p1.at(1)), cfToFloat(p1.at(2))],
+   [cfToFloat(p2.at(0)), cfToFloat(p2.at(1)), cfToFloat(p2.at(2))],
+   cfToFloat(val), cmap, wire)
+};
+
+`primSeg3D = { List(Any)`p0 * List(Any)`p1 * String`col * Any`sw ~>> Any :
+  ("seg",
+   [cfToFloat(p0.at(0)), cfToFloat(p0.at(1)), cfToFloat(p0.at(2))],
+   [cfToFloat(p1.at(0)), cfToFloat(p1.at(1)), cfToFloat(p1.at(2))],
+   col, cfToFloat(sw))
+};
+
+`primArrow3D = { List(Any)`p0 * List(Any)`p1 * String`col * Any`sw ~>> Any :
+  ("arr",
+   [cfToFloat(p0.at(0)), cfToFloat(p0.at(1)), cfToFloat(p0.at(2))],
+   [cfToFloat(p1.at(0)), cfToFloat(p1.at(1)), cfToFloat(p1.at(2))],
+   col, cfToFloat(sw))
+};
+
+# Append a 3D polyline curve as segment primitives
+`curvePrims3D = { List(Any)`pts * String`col * Any`sw ~>> List(Any) :
+  `out = local List(Any) [];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get + 1 >= pts.length; unit } ~
+     { : out := listAppend(out.get, primSeg3D(pts.at(i.get), pts.at(i.get + 1), col, sw)); i +:= 1; loop() })(unit)
+  };
+  loop();
+  out.get
+};
+
+# Append a 2D parametric surface grid (rows of 3D points) as shaded triangles or wireframe
+`gridPrims3D = { List(Any)`gridPts * Any`gridValsOpt * String`cmap * Bool`filled * Bool`showWire * String`wireCol ~>> List(Any) :
+  `nr = gridPts.length;
+  `nc = gridPts.at(0).length;
+  `hasVals = (gridValsOpt.length == nr);
+  `out = local List(Any) [];
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get + 1 >= nr; unit } ~
+     { :
+       `c = local Nat 0;
+       `cL = { :
+         ({ : c.get + 1 >= nc; unit } ~
+          { :
+            `p00 = gridPts.at(r.get).at(c.get);
+            `p10 = gridPts.at(r.get + 1).at(c.get);
+            `p01 = gridPts.at(r.get).at(c.get + 1);
+            `p11 = gridPts.at(r.get + 1).at(c.get + 1);
+            ({ : filled = Bool.true;
+               `v00 = ({ : hasVals = Bool.true; cfToFloat(gridValsOpt.at(r.get).at(c.get)) } ~ { : cfToFloat(p00.at(2)) })(unit);
+               `v10 = ({ : hasVals = Bool.true; cfToFloat(gridValsOpt.at(r.get + 1).at(c.get)) } ~ { : cfToFloat(p10.at(2)) })(unit);
+               `v01 = ({ : hasVals = Bool.true; cfToFloat(gridValsOpt.at(r.get).at(c.get + 1)) } ~ { : cfToFloat(p01.at(2)) })(unit);
+               `v11 = ({ : hasVals = Bool.true; cfToFloat(gridValsOpt.at(r.get + 1).at(c.get + 1)) } ~ { : cfToFloat(p11.at(2)) })(unit);
+               out := listAppend(out.get, primTri3D(p00, p10, p11, floatDiv(v00 + v10 + v11, 3.0), cmap, showWire));
+               out := listAppend(out.get, primTri3D(p00, p11, p01, floatDiv(v00 + v11 + v01, 3.0), cmap, showWire))
+             } ~
+             { :
+               out := listAppend(out.get, primSeg3D(p00, p10, wireCol, 0.55));
+               out := listAppend(out.get, primSeg3D(p00, p01, wireCol, 0.55))
+             })(unit);
+            c +:= 1; cL()
+          })(unit)
+       };
+       cL();
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  out.get
+};
+
+# Convert a 3D `MeshVal` (or elevated 2D `MeshVal` with z-values) into 3D primitives!
+`meshPrims3D = { MeshVal`m * Any`zValsOpt * Any`colorValsOpt * String`cmap * Bool`filled * Bool`showWire * String`wireCol ~>> List(Any) :
+  `hasZ = isTensorVal(zValsOpt);
+  `hasC = isTensorVal(colorValsOpt);
+  `vPt = { Nat`idx ~>> List(Float64) :
+    `p = m.vertices.at(idx);
+    `z = ({ : hasZ = Bool.true; f64Get(asF64Arr(zValsOpt.data), idx) } ~
+          { : p.length >= 3; p.at(2) } ~ { : 0.0 })(unit);
+    [p.at(0), p.at(1), z]
+  };
+  `out = local List(Any) [];
+  ({ : filled = Bool.true;
+     for `tri in m.faces do
+       `i0 = tri.at(0); `i1 = tri.at(1); `i2 = tri.at(2);
+       `p0 = vPt(i0); `p1 = vPt(i1); `p2 = vPt(i2);
+       `cv = ({ : hasC = Bool.true;
+                `cd = asF64Arr(colorValsOpt.data);
+                floatDiv(f64Get(cd, i0) + f64Get(cd, i1) + f64Get(cd, i2), 3.0)
+              } ~ { : floatDiv(p0.at(2) + p1.at(2) + p2.at(2), 3.0) })(unit);
+       out := listAppend(out.get, primTri3D(p0, p1, p2, cv, cmap, showWire))
+     od
+   } ~
+   { :
+     for `ed in m.edges do
+       out := listAppend(out.get, primSeg3D(vPt(ed.at(0)), vPt(ed.at(1)), wireCol, 0.5))
+     od
+   })(unit);
+  out.get
+};
+
+# Core Painter's-Algorithm Depth-Sorted 3D Scene Renderer (`plotScene3D`)
+`plotScene3D = { List(Any)`prims * Any`azimDeg * Any`elevDeg * String`title * Bool`showBox * Any`wVal * Any`hVal ~>> PlotVal :
+  `w = cfToFloat(wVal); `h = cfToFloat(hVal);
+  `deg2rad = floatDiv(3.14159265358979323846, 180.0);
+  `az = cfToFloat(azimDeg) × deg2rad;
+  `el = cfToFloat(elevDeg) × deg2rad;
+
+  # Camera orthonormal axes (right, up, view-depth)
+  `rx = 0.0 - mathSin(az);           `ry = mathCos(az);           `rz = 0.0;
+  `ux = 0.0 - mathCos(az) × mathSin(el); `uy = 0.0 - mathSin(az) × mathSin(el); `uz = mathCos(el);
+  `fx = mathCos(az) × mathCos(el);  `fy = mathSin(az) × mathCos(el);  `fz = mathSin(el);
+
+  # Light direction (normalized camera-offset key light for crisp 3D surface shading)
+  `lx0 = fx + 0.45 × rx + 0.65 × ux;
+  `ly0 = fy + 0.45 × ry + 0.65 × uy;
+  `lz0 = fz + 0.45 × rz + 0.65 × uz;
+  `ll = mathSqrt(lx0 × lx0 + ly0 × ly0 + lz0 × lz0);
+  `lx = floatDiv(lx0, ll); `ly = floatDiv(ly0, ll); `lz = floatDiv(lz0, ll);
+
+  # 1. Compute 3D bounding box & scalar value range
+  `xmin = local(Float64, 1000000000.0); `xmax = local(Float64, 0.0 - 1000000000.0);
+  `ymin = local(Float64, 1000000000.0); `ymax = local(Float64, 0.0 - 1000000000.0);
+  `zmin = local(Float64, 1000000000.0); `zmax = local(Float64, 0.0 - 1000000000.0);
+  `vmin = local(Float64, 1000000000.0); `vmax = local(Float64, 0.0 - 1000000000.0);
+
+  `updB = { List(Float64)`p ~>> Unit :
+    `x = p.at(0); `y = p.at(1); `z = p.at(2);
+    ({ : x < xmin.get; xmin := x } ~ { : unit })(unit);
+    ({ : x > xmax.get; xmax := x } ~ { : unit })(unit);
+    ({ : y < ymin.get; ymin := y } ~ { : unit })(unit);
+    ({ : y > ymax.get; ymax := y } ~ { : unit })(unit);
+    ({ : z < zmin.get; zmin := z } ~ { : unit })(unit);
+    ({ : z > zmax.get; zmax := z } ~ { : unit })(unit);
+    unit
+  };
+
+  for `pr in prims do
+    `tl = tupleToList(pr);
+    `kind = tl.at(0);
+    ({ : kind = "tri";
+       updB(tl.at(1)); updB(tl.at(2)); updB(tl.at(3));
+       `vv = tl.at(4);
+       ({ : vv < vmin.get; vmin := vv } ~ { : unit })(unit);
+       ({ : vv > vmax.get; vmax := vv } ~ { : unit })(unit)
+     } ~
+     { : updB(tl.at(1)); updB(tl.at(2)) })(unit)
+  od;
+
+  `cx = 0.5 × (xmin.get + xmax.get);
+  `cy = 0.5 × (ymin.get + ymax.get);
+  `cz = 0.5 × (zmin.get + zmax.get);
+  `sx0 = ({ : xmax.get - xmin.get < 0.000001; 1.0 } ~ { : xmax.get - xmin.get })(unit);
+  `sy0 = ({ : ymax.get - ymin.get < 0.000001; 1.0 } ~ { : ymax.get - ymin.get })(unit);
+  `sz0 = ({ : zmax.get - zmin.get < 0.000001; 1.0 } ~ { : zmax.get - zmin.get })(unit);
+  `sMax = ({ : sx0 >= sy0; ({ : sx0 >= sz0; sx0 } ~ { : sz0 })(unit) } ~ { : ({ : sy0 >= sz0; sy0 } ~ { : sz0 })(unit) })(unit);
+  `sMin = ({ : sx0 <= sy0; ({ : sx0 <= sz0; sx0 } ~ { : sz0 })(unit) } ~ { : ({ : sy0 <= sz0; sy0 } ~ { : sz0 })(unit) })(unit);
+  # Use true isotropic geometry scaling when aspect ratio <= 5.5 (tori, spheres, surfaces!)
+  `useIso = (floatDiv(sMax, sMin) <=? 5.5);
+  `sx = ({ : useIso = Bool.true; sMax } ~ { : sx0 })(unit);
+  `sy = ({ : useIso = Bool.true; sMax } ~ { : sy0 })(unit);
+  `sz = ({ : useIso = Bool.true; sMax } ~ { : sz0 })(unit);
+  `vSpan = ({ : vmax.get - vmin.get < 0.000001; 1.0 } ~ { : vmax.get - vmin.get })(unit);
+
+  # Normalize to [-1, 1]^3 box (for clean aspect-balanced 3D axes!)
+  `projPt = { List(Float64)`p ~>> (Float64 * Float64 * Float64) :
+    `nx = floatDiv(p.at(0) - cx, 0.5 × sx);
+    `ny = floatDiv(p.at(1) - cy, 0.5 × sy);
+    `nz = floatDiv(p.at(2) - cz, 0.5 × sz);
+    `px = nx × rx + ny × ry + nz × rz;
+    `py = nx × ux + ny × uy + nz × uz;
+    `pz = nx × fx + ny × fy + nz × fz;
+    # Gentle perspective foreshortening (camera at distance 6.5)
+    `persp = floatDiv(6.5, 6.5 - pz);
+    (px × persp, py × persp, pz)
+  };
+
+  `padT = ({ : title.length > 0; 22.0 } ~ { : 8.0 })(unit);
+  `sc = 0.36 × ({ : w < h - padT; w } ~ { : h - padT })(unit);
+  `midX = 0.5 × w;
+  `midY = padT + 0.52 × (h - padT);
+
+  `toScreen = { List(Float64)`p ~>> (Float64 * Float64 * Float64) :
+    (`px, `py, `pz) = projPt(p);
+    (midX + px × sc, midY - py × sc, pz)
+  };
+
+  `parts = local List(String) [];
+  ({ : title.length > 0;
+     parts := listAppend(parts.get,
+       "<text x=\"" + svgF(0.5 × w) + "\" y=\"15\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"11\" font-weight=\"bold\" fill=\"#111\">"
+       + svgEsc(title) + "</text>")
+   } ~ { : unit })(unit);
+
+  # Optional subtle 3D coordinate bounding wireframe box + axis labels
+  ({ : showBox = Bool.true;
+     `b000 = [xmin.get, ymin.get, zmin.get]; `b100 = [xmax.get, ymin.get, zmin.get];
+     `b010 = [xmin.get, ymax.get, zmin.get]; `b110 = [xmax.get, ymax.get, zmin.get];
+     `b001 = [xmin.get, ymin.get, zmax.get]; `b101 = [xmax.get, ymin.get, zmax.get];
+     `b011 = [xmin.get, ymax.get, zmax.get]; `b111 = [xmax.get, ymax.get, zmax.get];
+     `boxEdges = [
+       (b000, b100), (b100, b110), (b110, b010), (b010, b000),
+       (b001, b101), (b101, b111), (b111, b011), (b011, b001),
+       (b000, b001), (b100, b101), (b110, b111), (b010, b011)
+     ];
+     for `be in boxEdges do
+       (`ba, `bb) = be;
+       (`x0, `y0, `z0) = toScreen(ba);
+       (`x1, `y1, `z1) = toScreen(bb);
+       parts := listAppend(parts.get,
+         "<line x1=\"" + svgF(x0) + "\" y1=\"" + svgF(y0) + "\" x2=\"" + svgF(x1) + "\" y2=\"" + svgF(y1)
+         + "\" stroke=\"#d2d2d2\" stroke-width=\"0.65\"/>")
+     od;
+     # Subtle axis labels at edge midpoints
+     (`lxX, `lyX, `lzX) = toScreen([cx, ymin.get, zmin.get]);
+     (`lxY, `lyY, `lzY) = toScreen([xmin.get, cy, zmin.get]);
+     (`lxZ, `lyZ, `lzZ) = toScreen([xmin.get, ymin.get, cz]);
+     parts := listAppend(parts.get, "<text x=\"" + svgF(lxX) + "\" y=\"" + svgF(lyX + 10.0) + "\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"#555\">x</text>");
+     parts := listAppend(parts.get, "<text x=\"" + svgF(lxY - 8.0) + "\" y=\"" + svgF(lyY + 6.0) + "\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"#555\">y</text>");
+     parts := listAppend(parts.get, "<text x=\"" + svgF(lxZ - 9.0) + "\" y=\"" + svgF(lyZ) + "\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"#555\">z</text>")
+   } ~ { : unit })(unit);
+
+  # 2. Build (depthKey, svgElement) pairs and sort back-to-front in O(N log N) via C99 `sortIntPairs`!
+  `renderPairs = local List(Any) [];
+  for `pr in prims do
+    `tl = tupleToList(pr);
+    `kind = tl.at(0);
+    ({ : kind = "tri";
+       `p0 = tl.at(1); `p1 = tl.at(2); `p2 = tl.at(3);
+       `vv = tl.at(4); `cmap = tl.at(5); `wire = tl.at(6);
+       (`x0, `y0, `z0) = toScreen(p0);
+       (`x1, `y1, `z1) = toScreen(p1);
+       (`x2, `y2, `z2) = toScreen(p2);
+       `zAvg = floatDiv(z0 + z1 + z2, 3.0);
+
+       # Compute unit surface normal in normalized coordinates for smooth Lambert lighting
+       `e1x = floatDiv(p1.at(0) - p0.at(0), sx); `e1y = floatDiv(p1.at(1) - p0.at(1), sy); `e1z = floatDiv(p1.at(2) - p0.at(2), sz);
+       `e2x = floatDiv(p2.at(0) - p0.at(0), sx); `e2y = floatDiv(p2.at(1) - p0.at(1), sy); `e2z = floatDiv(p2.at(2) - p0.at(2), sz);
+       `nx = e1y × e2z - e1z × e2y;
+       `ny = e1z × e2x - e1x × e2z;
+       `nz = e1x × e2y - e1y × e2x;
+       `nl = mathSqrt(nx × nx + ny × ny + nz × nz);
+       `ndotl = ({ : nl > 0.00000001; mathAbs(floatDiv(nx × lx + ny × ly + nz × lz, nl)) } ~ { : 0.6 })(unit);
+       `shade = 0.36 + 0.64 × ndotl;
+       (`cr, `cg, `cb) = colormapRGB(cmap, floatDiv(vv - vmin.get, vSpan));
+       `fill = rgbStr(cr × shade, cg × shade, cb × shade);
+       `stroke = ({ : wire = Bool.true; " stroke=\"#222\" stroke-width=\"0.35\"" } ~
+                  { : " stroke=\"" + fill + "\" stroke-width=\"0.4\"" })(unit);
+       `el = "<polygon points=\"" + svgF(x0) + "," + svgF(y0) + " " + svgF(x1) + "," + svgF(y1) + " " + svgF(x2) + "," + svgF(y2) + "\" fill=\"" + fill + "\"" + stroke + "/>";
+       renderPairs := listAppend(renderPairs.get, (floatToInt(mathRound(zAvg × 100000.0)), el))
+     } ~
+     { : kind = "seg";
+       `p0 = tl.at(1); `p1 = tl.at(2); `col = tl.at(3); `sw = tl.at(4);
+       (`x0, `y0, `z0) = toScreen(p0);
+       (`x1, `y1, `z1) = toScreen(p1);
+       `zAvg = 0.5 × (z0 + z1) + 0.002;
+       `el = "<line x1=\"" + svgF(x0) + "\" y1=\"" + svgF(y0) + "\" x2=\"" + svgF(x1) + "\" y2=\"" + svgF(y1) + "\" stroke=\"" + col + "\" stroke-width=\"" + svgF(sw) + "\" stroke-linecap=\"round\"/>";
+       renderPairs := listAppend(renderPairs.get, (floatToInt(mathRound(zAvg × 100000.0)), el))
+     } ~
+     { : # "arr"
+       `p0 = tl.at(1); `p1 = tl.at(2); `col = tl.at(3); `sw = tl.at(4);
+       (`x0, `y0, `z0) = toScreen(p0);
+       (`x1, `y1, `z1) = toScreen(p1);
+       `zAvg = 0.5 × (z0 + z1) + 0.004;
+       `dvx = x1 - x0; `dvy = y1 - y0;
+       `dvl = mathSqrt(dvx × dvx + dvy × dvy);
+       `head = ({ : dvl > 0.5; svgArrowHead2D(x1, y1, floatDiv(dvx, dvl), floatDiv(dvy, dvl), 4.0, col) } ~ { : "" })(unit);
+       `el = "<line x1=\"" + svgF(x0) + "\" y1=\"" + svgF(y0) + "\" x2=\"" + svgF(x1) + "\" y2=\"" + svgF(y1) + "\" stroke=\"" + col + "\" stroke-width=\"" + svgF(sw) + "\"/>" + head;
+       renderPairs := listAppend(renderPairs.get, (floatToInt(mathRound(zAvg × 100000.0)), el))
+     })(unit)
+  od;
+
+  `sorted = sortIntPairs(renderPairs.get);
+  for `sp in sorted do
+    (`dk, `el) = sp;
+    parts := listAppend(parts.get, el)
+  od;
+  makePlot(w, h, strJoin("\n", parts.get))
+};
+
+# Convenience 3D Wrappers:
+
+`plotLines3D = { List(Any)`curves * Any`azim * Any`elev * String`title * Any`wVal * Any`hVal ~>> PlotVal :
+  `prims = local List(Any) [];
+  for `c in curves do
+    (`pts, `col, `sw) = c;
+    for `pr in curvePrims3D(pts, col, sw) do prims := listAppend(prims.get, pr) od
+  od;
+  plotScene3D(prims.get, azim, elev, title, Bool.true, wVal, hVal)
+};
+
+`plotMesh3D = { List(Any)`gridPts * Any`gridValsOpt * String`cmap * Any`azim * Any`elev * Bool`showWire * String`title * Any`wVal * Any`hVal ~>> PlotVal :
+  `prims = gridPrims3D(gridPts, gridValsOpt, cmap, Bool.true, showWire, "#222");
+  plotScene3D(prims, azim, elev, title, Bool.true, wVal, hVal)
+};
+
+`plotWireframe3D = { List(Any)`gridPts * Any`azim * Any`elev * String`title * Any`wVal * Any`hVal ~>> PlotVal :
+  `prims = gridPrims3D(gridPts, [], "gray", Bool.false, Bool.true, "#1f4e79");
+  plotScene3D(prims, azim, elev, title, Bool.true, wVal, hVal)
+};
+
+# 3D RK4 Streamplot with Directional Arrowheads & Speed Coloring!
+`streamPrims3D = { Any`vfFn * List(Any)`bounds * Nat`nGrid * Nat`nSteps * Any`stepScale * Any`exclRadius ~>> List(Any) :
+  `x0 = cfToFloat(bounds.at(0)); `x1 = cfToFloat(bounds.at(1));
+  `y0 = cfToFloat(bounds.at(2)); `y1 = cfToFloat(bounds.at(3));
+  `z0 = cfToFloat(bounds.at(4)); `z1 = cfToFloat(bounds.at(5));
+  `rx = x1 - x0; `ry = y1 - y0; `rz = z1 - z0;
+  `minR = ({ : rx < ry; ({ : rx < rz; rx } ~ { : rz })(unit) } ~ { : ({ : ry < rz; ry } ~ { : rz })(unit) })(unit);
+  `ds = cfToFloat(stepScale) × minR;
+  `exR2 = cfToFloat(exclRadius) × cfToFloat(exclRadius);
+
+  `inB = { Float64`x * Float64`y * Float64`z =>> Bool :
+    ({ : x >= x0; x <= x1; y >= y0; y <= y1; z >= z0; z <= z1;
+         ({ : exR2 > 0.0; x × x + y × y + z × z > exR2 } ~ { : Bool.true })(unit) = Bool.true;
+       Bool.true
+     } ~ { : Bool.false })(unit)
+  };
+
+  `prims = local List(Any) [];
+  `iz = local Nat 0;
+  `zL = { :
+    ({ : iz.get >= nGrid; unit } ~
+     { :
+       `sz = z0 + floatDiv(intToFloat(iz.get) + 0.5, intToFloat(nGrid)) × rz;
+       `iy = local Nat 0;
+       `yL = { :
+         ({ : iy.get >= nGrid; unit } ~
+          { :
+            `sy = y0 + floatDiv(intToFloat(iy.get) + 0.5, intToFloat(nGrid)) × ry;
+            `ix = local Nat 0;
+            `xL = { :
+              ({ : ix.get >= nGrid; unit } ~
+               { :
+                 `sx = x0 + floatDiv(intToFloat(ix.get) + 0.5, intToFloat(nGrid)) × rx;
+                 ({ : inB(sx, sy, sz) = Bool.true;
+                    `cx = local(Float64, sx); `cy = local(Float64, sy); `cz = local(Float64, sz);
+                    `pts = local List(Any) [[sx, sy, sz]];
+                    `st = local Nat 0;
+                    `sL = { :
+                      ({ : st.get >= nSteps; unit } ~
+                       { :
+                         `v1 = vfFn([cx.get, cy.get, cz.get]);
+                         `vx = cfToFloat(v1.at(0)); `vy = cfToFloat(v1.at(1)); `vz = cfToFloat(v1.at(2));
+                         `sp = mathSqrt(vx × vx + vy × vy + vz × vz);
+                         ({ : sp < 0.000001; unit } ~
+                          { :
+                            `nx = cx.get + ds × floatDiv(vx, sp);
+                            `ny = cy.get + ds × floatDiv(vy, sp);
+                            `nz = cz.get + ds × floatDiv(vz, sp);
+                            ({ : inB(nx, ny, nz) = Bool.false; unit } ~
+                             { :
+                               pts := listAppend(pts.get, [nx, ny, nz]);
+                               cx := nx; cy := ny; cz := nz;
+                               st +:= 1; sL()
+                             })(unit)
+                          })(unit)
+                       })(unit)
+                    };
+                    sL();
+                    `pl = pts.get;
+                    ({ : pl.length >= 3;
+                       `tCol = floatDiv(intToFloat(iz.get), intToFloat(nGrid));
+                       (`cr, `cg, `cb) = colormapRGB("viridis", tCol);
+                       `col = rgbStr(cr × 0.85, cg × 0.85, cb × 0.85);
+                       `k = local Nat 0;
+                       `kL = { :
+                         ({ : k.get + 1 >= pl.length; unit } ~
+                          { :
+                            `pr = ({ : k.get + 2 = pl.length; primArrow3D(pl.at(k.get), pl.at(k.get + 1), col, 0.9) } ~
+                                   { : primSeg3D(pl.at(k.get), pl.at(k.get + 1), col, 0.85) })(unit);
+                            prims := listAppend(prims.get, pr);
+                            k +:= 1; kL()
+                          })(unit)
+                       };
+                       kL()
+                     } ~ { : unit })(unit)
+                  } ~ { : unit })(unit);
+                 ix +:= 1; xL()
+               })(unit)
+            };
+            xL();
+            iy +:= 1; yL()
+          })(unit)
+       };
+       yL();
+       iz +:= 1; zL()
+     })(unit)
+  };
+  zL();
+  prims.get
+};
+
+`plotStream3D = { Any`vfFn * List(Any)`bounds * Nat`nGrid * Any`azim * Any`elev * String`title * Any`wVal * Any`hVal ~>> PlotVal :
+  `prims = streamPrims3D(vfFn, bounds, nGrid, 12, 0.045, 0.0);
+  plotScene3D(prims, azim, elev, title, Bool.true, wVal, hVal)
+};
+
+# Tangent-Space Streamplot directly ON a 3D Parametric Surface (Ex 0.74: S^2 and T^2!)
+`plotSurfaceStream3D = { Any`surfFn * Any`vfUV * List(Any)`uRange * List(Any)`vRange * Nat`nSeed * Any`azim * Any`elev * String`title * Any`wVal * Any`hVal ~>> PlotVal :
+  `u0 = cfToFloat(uRange.at(0)); `u1 = cfToFloat(uRange.at(1));
+  `v0 = cfToFloat(vRange.at(0)); `v1 = cfToFloat(vRange.at(1));
+  # Build subtle background wireframe of the surface
+  `nu = 18; `nv = 24;
+  `gPts = local List(Any) [];
+  `iu = local Nat 0;
+  `uL = { :
+    ({ : iu.get > nu; unit } ~
+     { :
+       `u = u0 + floatDiv(intToFloat(iu.get), intToFloat(nu)) × (u1 - u0);
+       `row = local List(Any) [];
+       `iv = local Nat 0;
+       `vL = { :
+         ({ : iv.get > nv; unit } ~
+          { :
+            `v = v0 + floatDiv(intToFloat(iv.get), intToFloat(nv)) × (v1 - v0);
+            row := listAppend(row.get, surfFn([u, v]));
+            iv +:= 1; vL()
+          })(unit)
+       };
+       vL();
+       gPts := listAppend(gPts.get, row.get);
+       iu +:= 1; uL()
+     })(unit)
+  };
+  uL();
+  `prims = local(List(Any), gridPrims3D(gPts.get, [], "gray", Bool.false, Bool.true, "#c8cfd8"));
+
+  # Integrate streamlines in (u, v) parameter space and lift to 3D via surfFn!
+  `du = 0.03 × (u1 - u0); `dv = 0.03 × (v1 - v0);
+  `ds = ({ : du < dv; du } ~ { : dv })(unit);
+  `su = local Nat 0;
+  `suL = { :
+    ({ : su.get >= nSeed; unit } ~
+     { :
+       `us0 = u0 + floatDiv(intToFloat(su.get) + 0.5, intToFloat(nSeed)) × (u1 - u0);
+       `sv = local Nat 0;
+       `svL = { :
+         ({ : sv.get >= nSeed; unit } ~
+          { :
+            `vs0 = v0 + floatDiv(intToFloat(sv.get) + 0.5, intToFloat(nSeed)) × (v1 - v0);
+            `cu = local(Float64, us0); `cv = local(Float64, vs0);
+            `pts3 = local List(Any) [surfFn([us0, vs0])];
+            `st = local Nat 0;
+            `stL = { :
+              ({ : st.get >= 14; unit } ~
+               { :
+                 `vf = vfUV([cu.get, cv.get]);
+                 `fu = cfToFloat(vf.at(0)); `fv = cfToFloat(vf.at(1));
+                 `sp = mathSqrt(fu × fu + fv × fv);
+                 ({ : sp < 0.000001; unit } ~
+                  { :
+                    `nu2 = cu.get + ds × floatDiv(fu, sp);
+                    `nv2 = cv.get + ds × floatDiv(fv, sp);
+                    ({ : nu2 < u0; unit } ~ { : nu2 > u1; unit } ~
+                     { : nv2 < v0; unit } ~ { : nv2 > v1; unit } ~
+                     { :
+                       pts3 := listAppend(pts3.get, surfFn([nu2, nv2]));
+                       cu := nu2; cv := nv2;
+                       st +:= 1; stL()
+                     })(unit)
+                  })(unit)
+               })(unit)
+            };
+            stL();
+            `pl = pts3.get;
+            ({ : pl.length >= 3;
+               (`cr, `cg, `cb) = colormapRGB("viridis", floatDiv(intToFloat(su.get), intToFloat(nSeed)));
+               `col = rgbStr(cr × 0.85, cg × 0.85, cb × 0.85);
+               `k = local Nat 0;
+               `kL = { :
+                 ({ : k.get + 1 >= pl.length; unit } ~
+                  { :
+                    `pr = ({ : k.get + 2 = pl.length; primArrow3D(pl.at(k.get), pl.at(k.get + 1), col, 1.0) } ~
+                           { : primSeg3D(pl.at(k.get), pl.at(k.get + 1), col, 0.95) })(unit);
+                    prims := listAppend(prims.get, pr);
+                    k +:= 1; kL()
+                  })(unit)
+               };
+               kL()
+             } ~ { : unit })(unit);
+            sv +:= 1; svL()
+          })(unit)
+       };
+       svL();
+       su +:= 1; suL()
+     })(unit)
+  };
+  suL();
+  plotScene3D(prims.get, azim, elev, title, Bool.true, wVal, hVal)
+};
+
+%^export all

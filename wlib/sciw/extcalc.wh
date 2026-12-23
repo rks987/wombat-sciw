@@ -1,0 +1,435 @@
+# wlib/sciw/extcalc.wh -- Exterior & Geometric Calculus (Exact AD / Levi-Civita Powered!)
+#
+# Uses Dual-lifted (`DualMV`) and Levi-Civita-lifted (`LCMV`) multivectors so every
+# differential operator has ZERO finite-difference truncation error:
+#   - `partialDeriv(f, x, i)`       : exact ∂f/∂x^i (scalars, FloatMV, SpaceMV)
+#   - `partialDeriv2(f, x, i, j)`   : exact ∂²f/(∂x^i ∂x^j) via Levi-Civita (ε¹ & ε¹⁰!)
+#   - `extDeriv(omega, x)` (`d`)    : exact exterior derivative dω = Σ e_i ∧ ∂_i ω
+#   - `extDeriv2(omega, x)`         : exact second exterior derivative d(dω) == 0!
+#   - `vecDeriv(F, x)` (`∇`)        : Hestenes geometric derivative ∇F = ∇·F + ∇∧F (Maxwell ∇F = J!)
+#   - `interiorProd(X, omega)`      : interior product ι_X ω = X ⌋ ω
+#   - `lieDeriv(X, omega, x)`       : Cartan's magic formula L_X ω = d(ι_X ω) + ι_X(dω)
+#   - `codiff(omega, x)` (`δ`)      : metric codifferential δ = ± ⋆ d ⋆
+#   - `hodgeLaplacian(omega, x)`    : Hodge-de Rham Laplacian Δ = dδ + δd
+
+%^package wombat.sciw.extcalc
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.map
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+%^import wombat.sciw.ga
+%^import wombat.sciw.ga_ext
+%^import wombat.sciw.ad
+
+# =========================================================================
+# 1. Dual-Lifted & Levi-Civita-Lifted Multivectors (`DualMV`, `LCMV`)
+# =========================================================================
+
+`DualMV = < :
+  `val : FloatMV;
+  `der : FloatMV;
+>;
+
+`LCMV = < :
+  `sig : ClSig;
+  `order : Nat;
+  `terms : List(Any);   # sorted list of (mask : Nat, coeff : LCVal)
+>;
+
+`isDualMV = { Any`x =>> Bool : valTag(x) == "struct:DualMV" };
+`isLCMV = { Any`x =>> Bool : valTag(x) == "struct:LCMV" };
+
+`dmvFromFloat = { FloatMV`m ~>> DualMV :
+  @<DualMV : val = m; der = mkFloatMV(m.sig, []);>
+};
+
+`dmvScaleDual = { FloatMV`m * DualVal`d ~>> DualMV :
+  @<DualMV : val = gaScale(m, d.val); der = gaScale(m, d.der);>
+};
+
+`dmvAddSub = { DualMV`a * DualMV`b * Bool`isSub ~>> DualMV :
+  @<DualMV :
+    val = gaAddSub2(a.val, b.val, isSub);
+    der = gaAddSub2(a.der, b.der, isSub);
+  >
+};
+
+`dmvScale = { DualMV`a * DualVal`d ~>> DualMV :
+  @<DualMV :
+    val = gaScale(a.val, d.val);
+    der = gaAddSub2(gaScale(a.der, d.val), gaScale(a.val, d.der), Bool.false);
+  >
+};
+
+`dmvNeg = { DualMV`a ~>> DualMV :
+  @<DualMV : val = gaNeg(a.val); der = gaNeg(a.der);>
+};
+
+`dmvGp = { DualMV`a * DualMV`b ~>> DualMV :
+  @<DualMV :
+    val = gaGp(a.val, b.val);
+    der = gaAddSub2(gaGp(a.der, b.val), gaGp(a.val, b.der), Bool.false);
+  >
+};
+
+`dmvWedge = { DualMV`a * DualMV`b ~>> DualMV :
+  @<DualMV :
+    val = gaWedge2(a.val, b.val);
+    der = gaAddSub2(gaWedge2(a.der, b.val), gaWedge2(a.val, b.der), Bool.false);
+  >
+};
+
+`dmvLContract = { DualMV`a * DualMV`b ~>> DualMV :
+  @<DualMV :
+    val = gaLContract2(a.val, b.val);
+    der = gaAddSub2(gaLContract2(a.der, b.val), gaLContract2(a.val, b.der), Bool.false);
+  >
+};
+
+`dmvHodge = { DualMV`a ~>> DualMV :
+  @<DualMV : val = gaHodge1(a.val); der = gaHodge1(a.der);>
+};
+
+# --- Levi-Civita Multivectors (`LCMV`) for exact higher-order mixed partial derivatives! ---
+
+`cleanLCMap = { Map(Nat, LCVal)`acc ~>> List(Any) :
+  `raw = local List(Any) [];
+  for `pair in acc.entries do
+    (`m, `c) = pair;
+    ({ : c.terms.length > 0; raw := listAppend(raw.get, (m, c)) } ~ { : unit })(unit)
+  od;
+  sortMaskTerms(raw.get)
+};
+
+`lcmvFromFloat = { FloatMV`m * Nat`ord ~>> LCMV :
+  `out = local List(Any) [];
+  for `p in m.terms do
+    (`mk, `c) = p;
+    out := listAppend(out.get, (mk, lcTerm(0, 1, c, ord)))
+  od;
+  @<LCMV : sig = m.sig; order = ord; terms = out.get;>
+};
+
+`lcmvScaleLC = { FloatMV`m * LCVal`lc ~>> LCMV :
+  `out = local List(Any) [];
+  for `p in m.terms do
+    (`mk, `c) = p;
+    `nc = lcScale(lc, c);
+    ({ : nc.terms.length > 0; out := listAppend(out.get, (mk, nc)) } ~ { : unit })(unit)
+  od;
+  @<LCMV : sig = m.sig; order = lc.order; terms = out.get;>
+};
+
+`lcmvAddSub = { LCMV`a * LCMV`b * Bool`isSub ~>> LCMV :
+  a.sig = b.sig;
+  `ord = lcMaxOrder(a.order, b.order);
+  `acc = local(Map(Nat, LCVal), emptyMap);
+  for `p in a.terms do (`m, `c) = p; acc := acc.get.put(m, c) od;
+  for `p in b.terms do
+    (`m, `c) = p;
+    `prev = ({ : acc.get.has(m) = Bool.true; acc.get.get(m) } ~ { : @<LCVal : order = ord; terms = [];> })(unit);
+    acc := acc.get.put(m, lcAddSub(prev, c, isSub))
+  od;
+  @<LCMV : sig = a.sig; order = ord; terms = cleanLCMap(acc.get);>
+};
+
+`lcmvScale = { LCMV`a * LCVal`s ~>> LCMV :
+  `ord = lcMaxOrder(a.order, s.order);
+  `out = local List(Any) [];
+  for `p in a.terms do
+    (`m, `c) = p;
+    `nc = lcMul(c, s);
+    ({ : nc.terms.length > 0; out := listAppend(out.get, (m, nc)) } ~ { : unit })(unit)
+  od;
+  @<LCMV : sig = a.sig; order = ord; terms = out.get;>
+};
+
+`lcmvNeg = { LCMV`a ~>> LCMV :
+  `out = local List(Any) [];
+  for `p in a.terms do (`m, `c) = p; out := listAppend(out.get, (m, lcNeg(c))) od;
+  @<LCMV : sig = a.sig; order = a.order; terms = out.get;>
+};
+
+`lcmvGp = { LCMV`a * LCMV`b ~>> LCMV :
+  a.sig = b.sig;
+  `s = a.sig;
+  `ord = lcMaxOrder(a.order, b.order);
+  `acc = local(Map(Nat, LCVal), emptyMap);
+  for `pa in a.terms do
+    (`ma, `ca) = pa;
+    for `pb in b.terms do
+      (`mb, `cb) = pb;
+      `sg = bladeGpSign(s, ma, mb);
+      ({ : sg ≠ 0;
+         `mc = bitXor(ma, mb);
+         `pr = lcMul(ca, cb);
+         `delta = ({ : sg < 0; lcNeg(pr) } ~ { : pr })(unit);
+         `prev = ({ : acc.get.has(mc) = Bool.true; acc.get.get(mc) } ~ { : @<LCVal : order = ord; terms = [];> })(unit);
+         acc := acc.get.put(mc, lcAddSub(prev, delta, Bool.false))
+       } ~ { : unit })(unit)
+    od
+  od;
+  @<LCMV : sig = s; order = ord; terms = cleanLCMap(acc.get);>
+};
+
+`lcmvWedge = { LCMV`a * LCMV`b ~>> LCMV :
+  a.sig = b.sig;
+  `s = a.sig; `d = sigDim(s);
+  `ord = lcMaxOrder(a.order, b.order);
+  `acc = local(Map(Nat, LCVal), emptyMap);
+  for `pa in a.terms do
+    (`ma, `ca) = pa;
+    for `pb in b.terms do
+      (`mb, `cb) = pb;
+      ({ : bitAnd(ma, mb) = 0;
+         `sg = reorderSign(ma, mb, d);
+         `mc = bitOr(ma, mb);
+         `pr = lcMul(ca, cb);
+         `delta = ({ : sg < 0; lcNeg(pr) } ~ { : pr })(unit);
+         `prev = ({ : acc.get.has(mc) = Bool.true; acc.get.get(mc) } ~ { : @<LCVal : order = ord; terms = [];> })(unit);
+         acc := acc.get.put(mc, lcAddSub(prev, delta, Bool.false))
+       } ~ { : unit })(unit)
+    od
+  od;
+  @<LCMV : sig = s; order = ord; terms = cleanLCMap(acc.get);>
+};
+
+# Extract FloatMV coefficient of eps^{p/q} from an LCMV
+`lcmvCoeff = { LCMV`a * Int`p * Int`q ~>> FloatMV :
+  `acc = local(Map(Nat, Float64), emptyMap);
+  for `pr in a.terms do
+    (`m, `lc) = pr;
+    `v = lcCoeff(lc, p, q);
+    ({ : mathAbs(v) > GA_EPS; acc := acc.get.put(m, v) } ~ { : unit })(unit)
+  od;
+  mkFloatMV(a.sig, cleanFloatMap(acc.get))
+};
+
+# =========================================================================
+# 2. Exact Partial Derivatives & Exterior / Geometric Calculus Operators
+# =========================================================================
+
+# Exact 1st partial derivative ∂f/∂x^i at point `xs` (works on scalars & FloatMV fields!)
+`partialDeriv = { Any`f * List(Any)`xs * Nat`i ~>> Any :
+  `n = xs.length;
+  `args = local List(Any) [];
+  `j = local Nat 0;
+  `loop = { :
+    ({ : j.get >= n; unit } ~
+     { :
+       `xj = cfToFloat(xs.at(j.get));
+       `dv = ({ : j.get = i; dual(xj, 1.0) } ~ { : dual(xj, 0.0) })(unit);
+       args := listAppend(args.get, dv);
+       j +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  `r = f(args.get);
+  ({ : isDualMV(r) = Bool.true; r.der } ~
+   { : isDualVal(r) = Bool.true; r.der } ~
+   { : isFloatMV(r) = Bool.true; mkFloatMV(r.sig, []) } ~
+   { : 0.0 })(unit)
+};
+
+# Exact 2nd partial derivative ∂²f/(∂x^i ∂x^j) via Levi-Civita field (ord=3, ZERO collision & ZERO FD error!):
+#   - i == j: 2 * [ε²] f(x + ε e_i)
+#   - i != j: (1/2) * ([ε²] f(x + ε(e_i + e_j)) - [ε²] f(x + ε(e_i - e_j)))
+`partialDeriv2Dir = { Any`f * List(Any)`xs * Nat`i * Nat`j * Float64`sgnJ ~>> Any :
+  `n = xs.length;
+  `ord = 3;
+  `args = local List(Any) [];
+  `k = local Nat 0;
+  `loop = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       `xk = lcTerm(0, 1, cfToFloat(xs.at(k.get)), ord);
+       `v = ({ : k.get = i; lcAddSub(xk, lcTerm(1, 1, 1.0, ord), Bool.false) } ~
+             { : k.get = j; lcAddSub(xk, lcTerm(1, 1, sgnJ, ord), Bool.false) } ~
+             { : xk })(unit);
+       args := listAppend(args.get, v);
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  `r = f(args.get);
+  ({ : isLCMV(r) = Bool.true; lcmvCoeff(r, 2, 1) } ~
+   { : isLCVal(r) = Bool.true; lcCoeff(r, 2, 1) } ~
+   { : isFloatMV(r) = Bool.true; mkFloatMV(r.sig, []) } ~
+   { : 0.0 })(unit)
+};
+
+`partialDeriv2 = { Any`f * List(Any)`xs * Nat`i * Nat`j ~>> Any :
+  ({ : i = j;
+     `c = partialDeriv2Dir(f, xs, i, j, 0.0);
+     ({ : isFloatMV(c) = Bool.true; gaScale(c, 2.0) } ~ { : cfToFloat(c) × 2.0 })(unit)
+   } ~
+   { :
+     `cp = partialDeriv2Dir(f, xs, i, j, 1.0);
+     `cm = partialDeriv2Dir(f, xs, i, j, 0.0 - 1.0);
+     ({ : isFloatMV(cp) = Bool.true; gaScale(gaAddSub2(cp, cm, Bool.true), 0.5) } ~
+      { : (cfToFloat(cp) - cfToFloat(cm)) × 0.5 })(unit)
+   })(unit)
+};
+
+# Extract signature `ClSig` of a FloatMV field evaluated at `xs`
+`fieldEvalFloat = { Any`f * List(Any)`xs ~>> FloatMV :
+  `fs = local List(Float64) [];
+  for `x in xs do fs := listAppend(fs.get, cfToFloat(x)) od;
+  f(fs.get)
+};
+
+# Coordinate-free Exterior Derivative: dω = Σ_i e_i ∧ (∂ω / ∂x^i)
+`extDeriv = { Any`omega * List(Any)`xs ~>> FloatMV :
+  `f0 = fieldEvalFloat(omega, xs);
+  `s = f0.sig;
+  `d = sigDim(s);
+  `acc = local(FloatMV, mkFloatMV(s, []));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= d; unit } ~
+     { :
+       `ei = gaBasisMV(s, bitShl(1, i.get));
+       `df = partialDeriv(omega, xs, i.get);
+       `dfMV = ({ : isFloatMV(df) = Bool.true; df } ~ { : gaScalarMV(s, cfToFloat(df)) })(unit);
+       acc := gaAddSub2(acc.get, gaWedge2(ei, dfMV), Bool.false);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  acc.get
+};
+
+# Exact Second Exterior Derivative: d(dω) = Σ_{i,j} (e_j ∧ e_i) ∧ ∂²ω/(∂x^j ∂x^i) (always == 0!)
+`extDeriv2 = { Any`omega * List(Any)`xs ~>> FloatMV :
+  `f0 = fieldEvalFloat(omega, xs);
+  `s = f0.sig;
+  `d = sigDim(s);
+  `acc = local(FloatMV, mkFloatMV(s, []));
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= d; unit } ~
+     { :
+       `ei = gaBasisMV(s, bitShl(1, i.get));
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= d; unit } ~
+          { :
+            `ej = gaBasisMV(s, bitShl(1, j.get));
+            `d2f = partialDeriv2(omega, xs, i.get, j.get);
+            `d2MV = ({ : isFloatMV(d2f) = Bool.true; d2f } ~ { : gaScalarMV(s, cfToFloat(d2f)) })(unit);
+            acc := gaAddSub2(acc.get, gaWedge2(gaWedge2(ej, ei), d2MV), Bool.false);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  acc.get
+};
+
+# Hestenes Geometric Vector Derivative: ∇F = Σ_i e^i * (∂F / ∂x^i)
+# (Note reciprocal basis vector e^i = g^{ii} e_i so in STA e^0 = g0, e^k = -g_k!)
+`vecDeriv = { Any`f * List(Any)`xs ~>> FloatMV :
+  `f0 = fieldEvalFloat(f, xs);
+  `s = f0.sig;
+  s.r = 0;
+  `d = sigDim(s);
+  `acc = local(FloatMV, mkFloatMV(s, []));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= d; unit } ~
+     { :
+       `ei = gaBasisMV(s, bitShl(1, i.get));
+       `gii = sigMetricBit(s, i.get);
+       `eUp = ({ : gii < 0; gaNeg(ei) } ~ { : ei })(unit);
+       `df = partialDeriv(f, xs, i.get);
+       `dfMV = ({ : isFloatMV(df) = Bool.true; df } ~ { : gaScalarMV(s, cfToFloat(df)) })(unit);
+       acc := gaAddSub2(acc.get, gaGp(eUp, dfMV), Bool.false);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  acc.get
+};
+
+# Interior Product ι_X ω = X ⌋ ω
+`interiorProd = { FloatMV`xVec * FloatMV`omega ~>> FloatMV :
+  gaLContract2(xVec, omega)
+};
+
+# Cartan's Magic Formula for Lie Derivative: L_X ω = d(ι_X ω) + ι_X(dω)
+`lieDeriv = { Any`xField * Any`omega * List(Any)`xs ~>> FloatMV :
+  `xAt = fieldEvalFloat(xField, xs);
+  `dOmega = extDeriv(omega, xs);
+  `term2 = gaLContract2(xAt, dOmega);
+  `iotaField = { Any`pt ~>> Any :
+    `xv = xField(pt);
+    `ov = omega(pt);
+    ({ : isDualMV(xv) = Bool.true; isDualMV(ov) = Bool.true; dmvLContract(xv, ov) } ~
+     { : isDualMV(xv) = Bool.true; isFloatMV(ov) = Bool.true; dmvLContract(xv, dmvFromFloat(ov)) } ~
+     { : isFloatMV(xv) = Bool.true; isDualMV(ov) = Bool.true; dmvLContract(dmvFromFloat(xv), ov) } ~
+     { : gaLContract2(xv, ov) })(unit)
+  };
+  `term1 = extDeriv(iotaField, xs);
+  gaAddSub2(term1, term2, Bool.false)
+};
+
+# Codifferential δ = (-1)^{n(k+1) + 1} * sgn(det g) * ⋆ d ⋆ ω  (for homogeneous grade-k or general MV!)
+`codiff = { Any`omega * List(Any)`xs ~>> FloatMV :
+  `f0 = fieldEvalFloat(omega, xs);
+  `s = f0.sig;
+  s.r = 0;
+  `n = sigDim(s);
+  `detSgn = ({ : bitAnd(s.q, 1) = 1; 0 - 1 } ~ { : 1 })(unit);
+  `starOmega = { Any`pt ~>> Any :
+    `ov = omega(pt);
+    ({ : isDualMV(ov) = Bool.true; dmvHodge(ov) } ~
+     { : gaHodge1(ov) })(unit)
+  };
+  `dStar = extDeriv(starOmega, xs);
+  `sDStar = gaHodge1(dStar);
+  # Apply grade-specific sign (-1)^{n*(k+1) + 1} * detSgn per term (where original grade k = resultGrade + 1)
+  `out = local List(Any) [];
+  for `p in sDStar.terms do
+    (`m, `c) = p;
+    `k = bitPopcount(m) + 1;
+    `exp = n × (k + 1) + 1;
+    `pSgn = ({ : bitAnd(exp, 1) = 1; 0 - 1 } ~ { : 1 })(unit) × detSgn;
+    `nc = ({ : pSgn < 0; 0.0 - c } ~ { : c })(unit);
+    out := listAppend(out.get, (m, nc))
+  od;
+  mkFloatMV(s, out.get)
+};
+
+# Exact Hodge-de Rham Laplacian Δω = (dδ + δd)ω on flat Cl(p, q, 0):
+# On flat orthogonal metrics, Δ = - Σ_i g^{ii} ∂²/∂(x^i)² (exact Weitzenböck / Bochner identity!)
+# Computed directly via exact Levi-Civita 2nd derivatives — zero truncation error!
+`hodgeLaplacian = { Any`omega * List(Any)`xs ~>> FloatMV :
+  `f0 = fieldEvalFloat(omega, xs);
+  `s = f0.sig;
+  s.r = 0;
+  `d = sigDim(s);
+  `acc = local(FloatMV, mkFloatMV(s, []));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= d; unit } ~
+     { :
+       `gii = sigMetricBit(s, i.get);
+       `d2 = partialDeriv2(omega, xs, i.get, i.get);
+       `d2MV = ({ : isFloatMV(d2) = Bool.true; d2 } ~ { : gaScalarMV(s, cfToFloat(d2)) })(unit);
+       # Δ = dδ + δd = - Σ g^{ii} ∂_i²  (positive-definite on Euclidean R^n: Δ(sin x) = +sin x!)
+       `signed = ({ : gii > 0; gaNeg(d2MV) } ~ { : d2MV })(unit);
+       acc := gaAddSub2(acc.get, signed, Bool.false);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  acc.get
+};
+
+%^export all

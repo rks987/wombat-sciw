@@ -1,0 +1,31 @@
+%/include wombat.wh
+# wlib/spec/mesh.wh -- Topos Specifications for Simplicial Complexes & Discrete Exterior Calculus (DEC)
+#
+# Formalizes the algebraic topology & cochain complex contracts underlying `wlib/sciw/mesh.wh`
+# and `wlib/sciw/pde.wh` (parity with `MeshTopology.jl` + Hirani/Desbrun DEC + Arnold-Falk-Winther FEEC):
+#   - Nilpotent exterior derivative / coboundary: d1(d0(f)) = 0
+#   - Discrete Stokes theorem: <d_k omega, sigma> = <omega, partial sigma>
+#   - Symmetric positive-definite discrete Hodge stars star_k
+#   - Discrete Hodge decomposition: Omega^1 = im(d0) (+) im(delta2) (+) H^1, dim(H^1) = beta_1
+
+%^package wombat.spec.mesh
+
+`CochainComplex2Spec(``C0:Type, ``C1:Type, ``C2:Type) = < :
+  `d0 : C0 =>> C1;
+  `d1 : C1 =>> C2;
+  `zero2 : C2;
+  `dSqZero% : ∀%{ C0`f =>> Prop : d1(d0(f)) =% zero2 };
+>;
+
+`DECComplexSpec(``C0:Type, ``C1:Type, ``C2:Type) = < :
+  `d0 : C0 =>> C1;
+  `d1 : C1 =>> C2;
+  `delta1 : C1 =>> C0;
+  `delta2 : C2 =>> C1;
+  `zero0 : C0;
+  `zero2 : C2;
+  `dSqZero% : ∀%{ C0`f =>> Prop : d1(d0(f)) =% zero2 };
+  `deltaSqZero% : ∀%{ C2`b =>> Prop : delta1(delta2(b)) =% zero0 };
+>;
+
+%^export all

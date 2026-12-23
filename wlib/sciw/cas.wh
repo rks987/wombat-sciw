@@ -1,0 +1,435 @@
+# wlib/sciw/cas.wh -- Pure-Wombat4 Symbolic Computer Algebra System (CAS)
+# Replaces external Lisp CAS (Reduce.jl) with a self-contained pure-Wombat4
+# symbolic expression engine supporting algebraic simplification, exact symbolic
+# differentiation, substitution, numeric evaluation, Taylor series, and LaTeX output!
+
+%^package wombat.sciw.cas
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.map
+%^import wombat.std.math
+%^import wombat.sciw.rat
+
+`SymVal = < :
+  `kind : String;       # "num" | "var" | "add" | "mul" | "pow" | "fn"
+  `num : Any;           # Int | CFrac | Float64 (for kind == "num")
+  `name : String;       # variable or function name
+  `args : List(Any);    # child SymVals
+>;
+
+`isSymVal = { Any`x =>> Bool : valTag(x) == "struct:SymVal" };
+
+`symNum = { Any`n ~>> SymVal :
+  @<SymVal : kind = "num"; num = n; name = ""; args = [];>
+};
+
+`sym = { String`nm =>> SymVal :
+  @<SymVal : kind = "var"; num = 0; name = nm; args = [];>
+};
+
+`asSym = { Any`x ~>> SymVal :
+  ({ : isSymVal(x) = Bool.true; x } ~ { : symNum(x) })(unit)
+};
+
+`symIsNum = { SymVal`s =>> Bool : s.kind == "num" };
+
+`symIsZeroVal = { SymVal`s ~>> Bool :
+  ({ : s.kind = "num";
+     `t = valTag(s.num);
+     ({ : t = "int"; ({ : s.num = 0; Bool.true } ~ { : Bool.false })(unit) } ~
+      { : t = "float"; ({ : mathAbs(s.num) <= 0.0000000000001; Bool.true } ~ { : Bool.false })(unit) } ~
+      { : t = "struct:CFrac"; cfIsZero(s.num) } ~
+      { : Bool.false })(unit)
+   } ~ { : Bool.false })(unit)
+};
+
+`symIsOneVal = { SymVal`s ~>> Bool :
+  ({ : s.kind = "num";
+     `t = valTag(s.num);
+     ({ : t = "int"; ({ : s.num = 1; Bool.true } ~ { : Bool.false })(unit) } ~
+      { : t = "float"; ({ : mathAbs(s.num - 1.0) <= 0.0000000000001; Bool.true } ~ { : Bool.false })(unit) } ~
+      { : t = "struct:CFrac"; cfIsOne(s.num) } ~
+      { : Bool.false })(unit)
+   } ~ { : Bool.false })(unit)
+};
+
+`symNumAdd = { Any`a * Any`b ~>> Any :
+  ({ : isExactNum(a) = Bool.true; isExactNum(b) = Bool.true; cfAdd(a, b) } ~
+   { : cfToFloat(a) + cfToFloat(b) })(unit)
+};
+
+`symNumMul = { Any`a * Any`b ~>> Any :
+  ({ : isExactNum(a) = Bool.true; isExactNum(b) = Bool.true; cfMul(a, b) } ~
+   { : cfToFloat(a) × cfToFloat(b) })(unit)
+};
+
+`symNumDiv = { Any`a * Any`b ~>> Any :
+  ({ : isExactNum(a) = Bool.true; isExactNum(b) = Bool.true; cfDiv(a, b) } ~
+   { : floatDiv(cfToFloat(a), cfToFloat(b)) })(unit)
+};
+
+`symKeyRef = static(Any, unit);
+
+`symKey = { SymVal`s ~>> String :
+  `selfFn = symKeyRef.get;
+  ({ : s.kind = "num"; "N(" + toString(s.num) + ")" } ~
+   { : s.kind = "var"; "V(" + s.name + ")" } ~
+   { :
+     `ps = local List(String) [];
+     for `a in s.args do ps := listAppend(ps.get, selfFn(a)) od;
+     s.kind + ":" + s.name + "(" + strJoin(",", ps.get) + ")"
+   })(unit)
+};
+symKeyRef := symKey;
+
+# Smart algebraic constructors (canonical constant folding, flattening & like-term combining!)
+`symAddRef = static(Any, unit);
+`symMulRef = static(Any, unit);
+`symPowRef = static(Any, unit);
+
+`symAdd = { SymVal`a * SymVal`b ~>> SymVal :
+  ({ : symIsZeroVal(a) = Bool.true; b } ~
+   { : symIsZeroVal(b) = Bool.true; a } ~
+   { : a.kind = "num"; b.kind = "num"; symNum(symNumAdd(a.num, b.num)) } ~
+   { :
+     # Flatten nested sums and combine identical terms with numeric coefficients!
+     `flat = local List(SymVal) [];
+     `push = { SymVal`x ~>> Unit :
+       ({ : x.kind = "add"; for `ch in x.args do flat := listAppend(flat.get, ch) od; unit } ~
+        { : flat := listAppend(flat.get, x); unit })(unit)
+     };
+     push(a); push(b);
+     `numAcc = local(Any, 0);
+     `hasNum = local(Bool, Bool.false);
+     `kOrder = local List(String) [];
+     `baseMap = local(Map(String, SymVal), emptyMap);
+     `coeffMap = local(Map(String, Any), emptyMap);
+     for `t in flat.get do
+       ({ : t.kind = "num";
+          numAcc := symNumAdd(numAcc.get, t.num);
+          hasNum := Bool.true
+        } ~
+        { :
+          # Split t = coeff * base if t is mul(num, rest)
+          (`tc, `tb) = ({ : t.kind = "mul"; t.args.length = 2; t.args.at(0).kind = "num";
+                          (t.args.at(0).num, t.args.at(1))
+                        } ~
+                        { : (1, t) })(unit);
+          `k = symKey(tb);
+          ({ : baseMap.get.has(k) = Bool.false;
+             kOrder := listAppend(kOrder.get, k);
+             baseMap := baseMap.get.put(k, tb);
+             coeffMap := coeffMap.get.put(k, tc)
+           } ~
+           { : coeffMap := coeffMap.get.put(k, symNumAdd(coeffMap.get.get(k), tc)) })(unit)
+        })(unit)
+     od;
+     `terms = local List(SymVal) [];
+     `mulFn = symMulRef.get;
+     for `k in kOrder.get do
+       `c = coeffMap.get.get(k);
+       `cs = symNum(c);
+       ({ : symIsZeroVal(cs) = Bool.false;
+          `bt = baseMap.get.get(k);
+          `tm = ({ : symIsOneVal(cs) = Bool.true; bt } ~ { : mulFn(cs, bt) })(unit);
+          terms := listAppend(terms.get, tm)
+        } ~ { : unit })(unit)
+     od;
+     `ns = symNum(numAcc.get);
+     ({ : hasNum.get = Bool.true; symIsZeroVal(ns) = Bool.false; terms := listAppend(terms.get, ns) } ~ { : unit })(unit);
+     `ts = terms.get;
+     ({ : ts.length = 0; symNum(0) } ~
+      { : ts.length = 1; ts.at(0) } ~
+      { : @<SymVal : kind = "add"; num = 0; name = ""; args = ts;> })(unit)
+   })(unit)
+};
+symAddRef := symAdd;
+
+`symMul = { SymVal`a * SymVal`b ~>> SymVal :
+  ({ : symIsZeroVal(a) = Bool.true; symNum(0) } ~
+   { : symIsZeroVal(b) = Bool.true; symNum(0) } ~
+   { : symIsOneVal(a) = Bool.true; b } ~
+   { : symIsOneVal(b) = Bool.true; a } ~
+   { : a.kind = "num"; b.kind = "num"; symNum(symNumMul(a.num, b.num)) } ~
+   { :
+     `flat = local List(SymVal) [];
+     `push = { SymVal`x ~>> Unit :
+       ({ : x.kind = "mul"; for `ch in x.args do flat := listAppend(flat.get, ch) od; unit } ~
+        { : flat := listAppend(flat.get, x); unit })(unit)
+     };
+     push(a); push(b);
+     `numAcc = local(Any, 1);
+     `kOrder = local List(String) [];
+     `baseMap = local(Map(String, SymVal), emptyMap);
+     `expMap = local(Map(String, Any), emptyMap);
+     for `f in flat.get do
+       ({ : f.kind = "num"; numAcc := symNumMul(numAcc.get, f.num) } ~
+        { :
+          (`fb, `fe) = ({ : f.kind = "pow"; f.args.length = 2; f.args.at(1).kind = "num";
+                          (f.args.at(0), f.args.at(1).num)
+                        } ~ { : (f, 1) })(unit);
+          `k = symKey(fb);
+          ({ : baseMap.get.has(k) = Bool.false;
+             kOrder := listAppend(kOrder.get, k);
+             baseMap := baseMap.get.put(k, fb);
+             expMap := expMap.get.put(k, fe)
+           } ~
+           { : expMap := expMap.get.put(k, symNumAdd(expMap.get.get(k), fe)) })(unit)
+        })(unit)
+     od;
+     `ns = symNum(numAcc.get);
+     ({ : symIsZeroVal(ns) = Bool.true; symNum(0) } ~
+      { :
+        `powFn = symPowRef.get;
+        `factors = local List(SymVal) [];
+        ({ : symIsOneVal(ns) = Bool.false; factors := listAppend(factors.get, ns) } ~ { : unit })(unit);
+        for `k in kOrder.get do
+          `e = expMap.get.get(k);
+          `es = symNum(e);
+          ({ : symIsZeroVal(es) = Bool.false;
+             `bt = baseMap.get.get(k);
+             `fac = ({ : symIsOneVal(es) = Bool.true; bt } ~ { : powFn(bt, es) })(unit);
+             factors := listAppend(factors.get, fac)
+           } ~ { : unit })(unit)
+        od;
+        `fs = factors.get;
+        ({ : fs.length = 0; symNum(1) } ~
+         { : fs.length = 1; fs.at(0) } ~
+         { : @<SymVal : kind = "mul"; num = 0; name = ""; args = fs;> })(unit)
+      })(unit)
+   })(unit)
+};
+symMulRef := symMul;
+
+`symNeg = { SymVal`a ~>> SymVal : symMul(symNum(0 - 1), a) };
+`symSub = { SymVal`a * SymVal`b ~>> SymVal : symAdd(a, symNeg(b)) };
+
+`symPow = { SymVal`base * SymVal`exp ~>> SymVal :
+  ({ : symIsZeroVal(exp) = Bool.true; symNum(1) } ~
+   { : symIsOneVal(exp) = Bool.true; base } ~
+   { : symIsZeroVal(base) = Bool.true; symNum(0) } ~
+   { : symIsOneVal(base) = Bool.true; symNum(1) } ~
+   { : base.kind = "num"; exp.kind = "num"; valTag(exp.num) = "int";
+     ({ : isExactNum(base.num) = Bool.true; symNum(cfPow(base.num, exp.num)) } ~
+      { : symNum(mathPow(cfToFloat(base.num), intToFloat(exp.num))) })(unit)
+   } ~
+   { : @<SymVal : kind = "pow"; num = 0; name = ""; args = [base, exp];> })(unit)
+};
+symPowRef := symPow;
+
+`symDiv = { SymVal`a * SymVal`b ~>> SymVal :
+  ({ : a.kind = "num"; b.kind = "num"; symNum(symNumDiv(a.num, b.num)) } ~
+   { : symMul(a, symPow(b, symNum(0 - 1))) })(unit)
+};
+
+`symFn = { String`nm * SymVal`arg ~>> SymVal :
+  @<SymVal : kind = "fn"; num = 0; name = nm; args = [arg];>
+};
+
+`symSin  = { SymVal`x ~>> SymVal : symFn("sin", x) };
+`symCos  = { SymVal`x ~>> SymVal : symFn("cos", x) };
+`symExp  = { SymVal`x ~>> SymVal : ({ : symIsZeroVal(x) = Bool.true; symNum(1) } ~ { : symFn("exp", x) })(unit) };
+`symLog  = { SymVal`x ~>> SymVal : ({ : symIsOneVal(x) = Bool.true; symNum(0) } ~ { : symFn("log", x) })(unit) };
+`symSqrt = { SymVal`x ~>> SymVal : symPow(x, symNum(ratMake(1, 2))) };
+
+# Exact Symbolic Differentiation d/dx
+`symDiffRef = static(Any, unit);
+
+`symDiff = { SymVal`expr * String`vName ~>> SymVal :
+  `selfFn = symDiffRef.get;
+  ({ : expr.kind = "num"; symNum(0) } ~
+   { : expr.kind = "var";
+     ({ : expr.name = vName; symNum(1) } ~ { : symNum(0) })(unit)
+   } ~
+   { : expr.kind = "add";
+     `acc = local(SymVal, symNum(0));
+     for `t in expr.args do acc := symAdd(acc.get, selfFn(t, vName)) od;
+     acc.get
+   } ~
+   { : expr.kind = "mul";
+     # Generalized product rule: d(f_0 * ... * f_{n-1}) = sum_i f'_i * prod_{j != i} f_j
+     `n = expr.args.length;
+     `acc = local(SymVal, symNum(0));
+     `i = local Nat 0;
+     `iL = { :
+       ({ : i.get >= n; unit } ~
+        { :
+          `di = selfFn(expr.args.at(i.get), vName);
+          ({ : symIsZeroVal(di) = Bool.false;
+             `term = local(SymVal, di);
+             `j = local Nat 0;
+             `jL = { :
+               ({ : j.get >= n; unit } ~
+                { :
+                  ({ : j.get ≠ i.get; term := symMul(term.get, expr.args.at(j.get)) } ~ { : unit })(unit);
+                  j +:= 1; jL()
+                })(unit)
+             };
+             jL();
+             acc := symAdd(acc.get, term.get)
+           } ~ { : unit })(unit);
+          i +:= 1; iL()
+        })(unit)
+     };
+     iL();
+     acc.get
+   } ~
+   { : expr.kind = "pow";
+     `u = expr.args.at(0);
+     `v = expr.args.at(1);
+     `du = selfFn(u, vName);
+     `dv = selfFn(v, vName);
+     ({ : symIsZeroVal(dv) = Bool.true;
+        # Power rule: v * u^(v-1) * du
+        symMul(symMul(v, symPow(u, symSub(v, symNum(1)))), du)
+      } ~
+      { :
+        # General exponential rule: u^v * (dv * log(u) + v * du / u)
+        symMul(expr, symAdd(symMul(dv, symLog(u)), symDiv(symMul(v, du), u)))
+      })(unit)
+   } ~
+   { : expr.kind = "fn";
+     `u = expr.args.at(0);
+     `du = selfFn(u, vName);
+     ({ : symIsZeroVal(du) = Bool.true; symNum(0) } ~
+      { : expr.name = "sin"; symMul(symCos(u), du) } ~
+      { : expr.name = "cos"; symMul(symNeg(symSin(u)), du) } ~
+      { : expr.name = "exp"; symMul(symExp(u), du) } ~
+      { : expr.name = "log"; symDiv(du, u) } ~
+      { : @⊥ })(unit)
+   } ~
+   { : @⊥ })(unit)
+};
+symDiffRef := symDiff;
+
+# Symbolic Substitution & Numeric Evaluation
+`symSubstRef = static(Any, unit);
+
+`symSubst = { SymVal`expr * String`vName * Any`repVal ~>> SymVal :
+  `selfFn = symSubstRef.get;
+  `rep = asSym(repVal);
+  ({ : expr.kind = "num"; expr } ~
+   { : expr.kind = "var"; ({ : expr.name = vName; rep } ~ { : expr })(unit) } ~
+   { : expr.kind = "add";
+     `acc = local(SymVal, symNum(0));
+     for `t in expr.args do acc := symAdd(acc.get, selfFn(t, vName, rep)) od;
+     acc.get
+   } ~
+   { : expr.kind = "mul";
+     `acc = local(SymVal, symNum(1));
+     for `f in expr.args do acc := symMul(acc.get, selfFn(f, vName, rep)) od;
+     acc.get
+   } ~
+   { : expr.kind = "pow";
+     symPow(selfFn(expr.args.at(0), vName, rep), selfFn(expr.args.at(1), vName, rep))
+   } ~
+   { : expr.kind = "fn";
+     `u = selfFn(expr.args.at(0), vName, rep);
+     ({ : expr.name = "sin"; symSin(u) } ~
+      { : expr.name = "cos"; symCos(u) } ~
+      { : expr.name = "exp"; symExp(u) } ~
+      { : expr.name = "log"; symLog(u) } ~
+      { : symFn(expr.name, u) })(unit)
+   } ~ { : @⊥ })(unit)
+};
+symSubstRef := symSubst;
+
+`symEvalRef = static(Any, unit);
+
+`symEval = { SymVal`expr * List(Any)`bindings ~>> Float64 :
+  `selfFn = symEvalRef.get;
+  `env = local(Map(String, Float64), emptyMap);
+  for `b in bindings do (`k, `v) = b; env := env.get.put(k, cfToFloat(v)) od;
+  `eMap = env.get;
+  `evRef = local Any unit;
+  `ev = { SymVal`nd ~>> Float64 :
+    `fn = evRef.get;
+    ({ : nd.kind = "num"; cfToFloat(nd.num) } ~
+     { : nd.kind = "var"; eMap.get(nd.name) } ~
+     { : nd.kind = "add";
+       `vs = local List(Float64) [];
+       for `t in nd.args do vs := listAppend(vs.get, fn(t)) od;
+       f64Sum(vs.get)
+     } ~
+     { : nd.kind = "mul";
+       `acc = local(Float64, 1.0);
+       for `f in nd.args do acc := acc.get × fn(f) od;
+       acc.get
+     } ~
+     { : nd.kind = "pow"; mathPow(fn(nd.args.at(0)), fn(nd.args.at(1))) } ~
+     { : nd.kind = "fn";
+       `u = fn(nd.args.at(0));
+       ({ : nd.name = "sin"; mathSin(u) } ~
+        { : nd.name = "cos"; mathCos(u) } ~
+        { : nd.name = "exp"; mathExp(u) } ~
+        { : nd.name = "log"; mathLog(u) } ~
+        { : @⊥ })(unit)
+     } ~ { : @⊥ })(unit)
+  };
+  evRef := ev;
+  ev(expr)
+};
+symEvalRef := symEval;
+
+# Exact Symbolic Taylor Series about x0 up to degree `deg`
+`symTaylor = { SymVal`expr * String`vName * Any`x0 * Nat`deg ~>> SymVal :
+  `xSym = sym(vName);
+  `x0Sym = asSym(x0);
+  `dx = symSub(xSym, x0Sym);
+  `curD = local(SymVal, expr);
+  `acc = local(SymVal, symNum(0));
+  `fact = local(Int, 1);
+  `k = local Nat 0;
+  `loop = { :
+    ({ : k.get > deg; unit } ~
+     { :
+       ({ : k.get >= 2; fact := fact.get × k.get } ~ { : unit })(unit);
+       `cAt = symSubst(curD.get, vName, x0Sym);
+       `term = symMul(symDiv(cAt, symNum(fact.get)), symPow(dx, symNum(k.get)));
+       acc := symAdd(acc.get, term);
+       ({ : k.get < deg; curD := symDiff(curD.get, vName) } ~ { : unit })(unit);
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  acc.get
+};
+
+`symToLatexRef = static(Any, unit);
+
+`symToLatex = { SymVal`s ~>> String :
+  `selfFn = symToLatexRef.get;
+  ({ : s.kind = "num";
+     ({ : isExactNum(s.num) = Bool.true; cfToLatex(s.num, Bool.true) } ~
+      { : floatFormat(cfToFloat(s.num)) })(unit)
+   } ~
+   { : s.kind = "var"; s.name } ~
+   { : s.kind = "add";
+     `ps = local List(String) [];
+     for `t in s.args do ps := listAppend(ps.get, selfFn(t)) od;
+     strReplace(strJoin(" + ", ps.get), "+ -", "- ")
+   } ~
+   { : s.kind = "mul";
+     `ps = local List(String) [];
+     for `f in s.args do
+       `fs = selfFn(f);
+       `wrapped = ({ : f.kind = "add"; "(" + fs + ")" } ~ { : fs })(unit);
+       ps := listAppend(ps.get, wrapped)
+     od;
+     strJoin(" \\cdot ", ps.get)
+   } ~
+   { : s.kind = "pow";
+     `bs = selfFn(s.args.at(0));
+     `bw = ({ : s.args.at(0).kind = "add"; "(" + bs + ")" } ~
+            { : s.args.at(0).kind = "mul"; "(" + bs + ")" } ~
+            { : bs })(unit);
+     bw + "^{" + selfFn(s.args.at(1)) + "}"
+   } ~
+   { : s.kind = "fn";
+     "\\" + s.name + "(" + selfFn(s.args.at(0)) + ")"
+   } ~ { : "" })(unit)
+};
+symToLatexRef := symToLatex;
+
+%^export all

@@ -1,0 +1,57 @@
+%/include wombat.wh
+# wlib/spec/ring.wh -- Topos-Founded Algebraic Core for Scientific Wombat (`sciw`)
+#
+# Formalizes the algebraic hierarchy unifying exact Q[i], approximate Float64,
+# validated outward-rounded Intervals, Metric Spaces, Clifford/Hodge Algebras,
+# and Simplicial Chain Complexes in Wombat4's Mitchell-Bénabou internal logic.
+
+%^package wombat.spec.ring
+
+`ScalarRing = < :
+  $base = `S : Type;
+  `zero : S;
+  `one  : S;
+  `add  : S * S =>> S;
+  `neg  : S =>> S;
+  `mul  : S * S =>> S;
+  `addAssoc% : ∀%{ S`a * S`b * S`c =>> Prop : add(a, add(b, c)) =% add(add(a, b), c) };
+  `addComm%  : ∀%{ S`a * S`b =>> Prop : add(a, b) =% add(b, a) };
+  `addZero%  : ∀%{ S`a =>> Prop : add(a, zero) =% a };
+  `addInv%   : ∀%{ S`a =>> Prop : add(a, neg(a)) =% zero };
+  `mulAssoc% : ∀%{ S`a * S`b * S`c =>> Prop : mul(a, mul(b, c)) =% mul(mul(a, b), c) };
+  `mulComm%  : ∀%{ S`a * S`b =>> Prop : mul(a, b) =% mul(b, a) };
+  `mulOne%   : ∀%{ S`a =>> Prop : mul(a, one) =% a };
+  `distrib%  : ∀%{ S`a * S`b * S`c =>> Prop : mul(a, add(b, c)) =% add(mul(a, b), mul(a, c)) };
+>;
+
+`MetricSpaceSpec(``R:ScalarRing) = < :
+  $base = `V : Type;
+  `add   : V * V =>> V;
+  `scale : R.S * V =>> V;
+  `g     : V * V =>> R.S;
+  `gSym% : ∀%{ V`u * V`v =>> Prop : g(u, v) =% g(v, u) };
+  `gLin% : ∀%{ R.S`a * V`u * V`v =>> Prop : g(scale(a, u), v) =% R.mul(a, g(u, v)) };
+>;
+
+`CliffordAlgebraSpec(``R:ScalarRing) = < :
+  $base = `A : Type;
+  `zero  : A;
+  `one   : A;
+  `add   : A * A =>> A;
+  `gp    : A * A =>> A;
+  `wedge : A * A =>> A;
+  `rev   : A =>> A;
+  `gpAssoc%    : ∀%{ A`x * A`y * A`z =>> Prop : gp(x, gp(y, z)) =% gp(gp(x, y), z) };
+  `wedgeAssoc% : ∀%{ A`x * A`y * A`z =>> Prop : wedge(x, wedge(y, z)) =% wedge(wedge(x, y), z) };
+  `revInvol%   : ∀%{ A`x =>> Prop : rev(rev(x)) =% x };
+  `revAnti%    : ∀%{ A`x * A`y =>> Prop : rev(gp(x, y)) =% gp(rev(y), rev(x)) };
+>;
+
+`ChainComplexSpec = < :
+  $base = `C : Type;
+  `zero : C;
+  `bd   : C =>> C;
+  `bdSquaredZero% : ∀%{ C`c =>> Prop : bd(bd(c)) =% zero };
+>;
+
+%^export all

@@ -1,0 +1,33 @@
+%/include wombat.wh
+# wlib/spec/diffgeom.wh -- Topos-Founded Differential Geometry & Principal Fiber Bundles
+#
+# Unifies Baez's `Torsor(G)`, Wombat4's native bidirectional embeddings (`<=>>`),
+# and Michael Reed's `Cartan.jl` / Principal Differential Geometric Algebra:
+#   - A coordinate Chart is a partial bidirectional embedding `Open(M) <=>> R^n`.
+#   - A Principal G-Bundle is a smooth family of G-Torsors over a base manifold M:
+#     choosing a local gauge or orthonormal moving frame IS trivializing a Torsor!
+#   - Cartan's Method of Moving Frames equips a FrameBundle with a solder form θ,
+#     connection 1-form ω, torsion Θ = dθ + ω ∧ θ, and curvature Ω = dω + ω ∧ ω.
+
+%^package wombat.spec.diffgeom
+
+`ChartSpec(``M:Type, ``Coord:Type) = < :
+  `fwd : M => Coord;
+  `rev : Coord => M;
+  `roundTrip% : ∀%{ Coord`c =>> Prop : fwd(rev(c)) =% c };
+>;
+
+`PrincipalBundleSpec(``M:Type, ``G:Group) = < :
+  $base = `P : Type;
+  `proj : P =>> M;
+  `act  : G.T * P =>> P;
+  `fiberPreserving% : ∀%{ G.T`g * P`p =>> Prop : proj(act(g, p)) =% proj(p) };
+  `actAssoc% : ∀%{ G.T`g * G.T`h * P`p =>> Prop : act(G.op(g, h), p) =% act(g, act(h, p)) };
+>;
+
+`ConnectionSpec(``Form1:Type, ``Form2:Type) = < :
+  `torsion   : Form1 * Form1 =>> Form2;
+  `curvature : Form1 =>> Form2;
+>;
+
+%^export all

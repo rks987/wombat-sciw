@@ -610,7 +610,7 @@
      })(unit)
   };
   loop();
-  @<TensorVal : shape = [d]; variance = ["up"]; data = out.get;>
+  @<TensorVal : shape = [d]; variance = ["up"]; data = f64FromList(out.get);>
 };
 
 `gaFromVec = { TensorVal`v * Any`alg ~>> FloatMV :
@@ -701,7 +701,7 @@
      })(unit)
   };
   rL();
-  @<TensorVal : shape = [n, n]; variance = ["up", "down"]; data = data.get;>
+  @<TensorVal : shape = [n, n]; variance = ["up", "down"]; data = f64FromList(data.get);>
 };
 
 `gaFromMatrix = { TensorVal`q ~>> FloatMV :
@@ -743,75 +743,154 @@
   for `row in rows do
     for `x in row do flat := listAppend(flat.get, x) od
   od;
-  @<TensorVal : shape = [nb, nb]; variance = ["up", "down"]; data = flat.get;>
+  @<TensorVal : shape = [nb, nb]; variance = ["up", "down"]; data = f64FromList(flat.get);>
+};
+
+# Compute sign (+1 or -1) of sorting a list of k distinct indices; returns 0 if any duplicate
+`gaPermParity = { List(Nat)`idxs ~>> Int :
+  `k = idxs.length;
+  `dup = local(Bool, Bool.false);
+  `inv = local Nat 0;
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= k; unit } ~
+     { : dup.get = Bool.true; unit } ~
+     { :
+       `ai = idxs.at(i.get);
+       `j = local(Nat, i.get + 1);
+       `jL = { :
+         ({ : j.get >= k; unit } ~
+          { : dup.get = Bool.true; unit } ~
+          { :
+            `aj = idxs.at(j.get);
+            ({ : ai = aj; dup := Bool.true } ~
+             { : ai > aj; inv +:= 1 } ~
+             { : unit })(unit);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  ({ : dup.get = Bool.true; 0 } ~
+   { : bitAnd(inv.get, 1) = 1; 0 - 1 } ~
+   { : 1 })(unit)
 };
 
 `mvToTensor = { FloatMV`mv * Nat`k ~>> TensorVal :
   `n = sigDim(mv.sig);
+  k >= 1;
   ({ : k = 1; gaToVec(mv) } ~
-   { : k = 2;
-     `out = local List(Float64) [];
-     `i = local Nat 0;
-     `iL = { :
-       ({ : i.get >= n; unit } ~
+   { :
+     `cMap = local(Map(Nat, Float64), emptyMap);
+     for `p in mv.terms do
+       (`m, `c) = p;
+       ({ : bitPopcount(m) = k; cMap := cMap.get.put(m, c) } ~ { : unit })(unit)
+     od;
+     `shp = local List(Nat) [];
+     `vars = local List(String) [];
+     `tot = local Nat 1;
+     `ax = local Nat 0;
+     `sL = { :
+       ({ : ax.get >= k; unit } ~
         { :
-          `j = local Nat 0;
-          `jL = { :
-            ({ : j.get >= n; unit } ~
-             { :
-               `val = ({ : i.get = j.get; 0.0 } ~
-                       { :
-                         `lo = ({ : i.get < j.get; i.get } ~ { : j.get })(unit);
-                         `hi = ({ : i.get < j.get; j.get } ~ { : i.get })(unit);
-                         `mask = bitOr(bitShl(1, lo), bitShl(1, hi));
-                         `sg = ({ : i.get < j.get; 1.0 } ~ { : 0.0 - 1.0 })(unit);
-                         `c = local(Float64, 0.0);
-                         for `p in mv.terms do (`m, `v) = p; ({ : m = mask; c := v } ~ { : unit })(unit) od;
-                         sg × c.get
-                       })(unit);
-               out := listAppend(out.get, val);
-               j +:= 1; jL()
-             })(unit)
-          };
-          jL();
-          i +:= 1; iL()
+          shp := listAppend(shp.get, n);
+          vars := listAppend(vars.get, "up");
+          tot := tot.get × n;
+          ax +:= 1; sL()
         })(unit)
      };
-     iL();
-     @<TensorVal : shape = [n, n]; variance = ["up", "up"]; data = out.get;>
-   } ~
-   { : @⊥ })(unit)
+     sL();
+     `st = tensorStrides(shp.get);
+     `out = local(Any, f64New(tot.get, 0.0));
+     `idx = local Nat 0;
+     `loop = { :
+       ({ : idx.get >= tot.get; unit } ~
+        { :
+          `rem = local(Nat, idx.get);
+          `coords = local List(Nat) [];
+          `mask = local Nat 0;
+          `a = local Nat 0;
+          `aL = { :
+            ({ : a.get >= k; unit } ~
+             { :
+               `s0 = st.at(a.get);
+               `co = (rem.get - intMod(rem.get, s0)) / s0;
+               rem := intMod(rem.get, s0);
+               coords := listAppend(coords.get, co);
+               mask := bitOr(mask.get, bitShl(1, co));
+               a +:= 1; aL()
+             })(unit)
+          };
+          aL();
+          `par = gaPermParity(coords.get);
+          ({ : par ≠ 0; cMap.get.has(mask.get) = Bool.true;
+             `c = cMap.get.get(mask.get);
+             `val = ({ : par < 0; 0.0 - c } ~ { : c })(unit);
+             out := f64Set(out.get, idx.get, val)
+           } ~ { : unit })(unit);
+          idx +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     @<TensorVal : shape = shp.get; variance = vars.get; data = out.get;>
+   })(unit)
 };
 
 `tensorToMv = { TensorVal`t * Any`alg ~>> FloatMV :
   `s = alg.sig;
   `n = sigDim(s);
-  ({ : t.shape.length = 1; gaFromVec(t, alg) } ~
-   { : t.shape.length = 2;
-     t.shape.at(0) = n; t.shape.at(1) = n;
+  `k = t.shape.length;
+  k >= 1;
+  ({ : k = 1; gaFromVec(t, alg) } ~
+   { :
+     for `d in t.shape do d = n od;
+     `kFact = local(Float64, 1.0);
+     `fi = local Nat 2;
+     `fL = { : ({ : fi.get > k; unit } ~ { : kFact := kFact.get × intToFloat(fi.get); fi +:= 1; fL() })(unit) };
+     fL();
+     `invKF = floatDiv(1.0, kFact.get);
+     `dt = asF64Arr(t.data);
+     `st = tensorStrides(t.shape);
+     `tot = dt.length;
      `acc = local(Map(Nat, Float64), emptyMap);
-     `i = local Nat 0;
-     `iL = { :
-       ({ : i.get >= n; unit } ~
+     `idx = local Nat 0;
+     `loop = { :
+       ({ : idx.get >= tot; unit } ~
         { :
-          `j = local(Nat, i.get + 1);
-          `jL = { :
-            ({ : j.get >= n; unit } ~
-             { :
-               `v = 0.5 × (t.data.at(i.get × n + j.get) - t.data.at(j.get × n + i.get));
-               `mask = bitOr(bitShl(1, i.get), bitShl(1, j.get));
-               acc := acc.get.put(mask, v);
-               j +:= 1; jL()
-             })(unit)
-          };
-          jL();
-          i +:= 1; iL()
+          `v = f64Get(dt, idx.get);
+          ({ : mathAbs(v) > GA_EPS;
+             `rem = local(Nat, idx.get);
+             `coords = local List(Nat) [];
+             `mask = local Nat 0;
+             `a = local Nat 0;
+             `aL = { :
+               ({ : a.get >= k; unit } ~
+                { :
+                  `s0 = st.at(a.get);
+                  `co = (rem.get - intMod(rem.get, s0)) / s0;
+                  rem := intMod(rem.get, s0);
+                  coords := listAppend(coords.get, co);
+                  mask := bitOr(mask.get, bitShl(1, co));
+                  a +:= 1; aL()
+                })(unit)
+             };
+             aL();
+             `par = gaPermParity(coords.get);
+             ({ : par ≠ 0;
+                `delta = ({ : par < 0; 0.0 - v } ~ { : v })(unit) × invKF;
+                `prev = ({ : acc.get.has(mask.get) = Bool.true; acc.get.get(mask.get) } ~ { : 0.0 })(unit);
+                acc := acc.get.put(mask.get, prev + delta)
+              } ~ { : unit })(unit)
+           } ~ { : unit })(unit);
+          idx +:= 1; loop()
         })(unit)
      };
-     iL();
+     loop();
      mkFloatMV(s, cleanFloatMap(acc.get))
-   } ~
-   { : @⊥ })(unit)
+   })(unit)
 };
 
 # --- Standard Float Clifford Algebra Descriptors ---
