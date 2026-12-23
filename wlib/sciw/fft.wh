@@ -1,0 +1,399 @@
+# wlib/sciw/fft.wh -- Fast Fourier Transform (Cooley-Tukey Radix-2 + Arbitrary-N DFT),
+#                     2D FFT, Power Spectrum, Fast Convolution & Spectral PDE Methods
+#
+# Backed by unboxed contiguous `Float64Array` real/imaginary buffers (`ComplexArr`) for
+# zero-boxing O(N log N) numerical performance in pure Wombat4!
+
+%^package wombat.sciw.fft
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+
+`ComplexArr = < :
+  `len : Nat;
+  `re : Any;       # Float64Array
+  `im : Any;       # Float64Array
+>;
+
+`isComplexArr = { Any`x =>> Bool : valTag(x) == "struct:ComplexArr" };
+
+`complexArr = { Any`reIn * Any`imIn ~>> ComplexArr :
+  `r = asF64Arr(reIn);
+  `m = asF64Arr(imIn);
+  (r.length == m.length) = Bool.true;
+  @<ComplexArr : len = r.length; re = r; im = m;>
+};
+
+`isPow2 = { Nat`n =>> Bool :
+  ({ : n = 0; Bool.false } ~
+   { : bitAnd(n, n - 1) == 0 })(unit)
+};
+
+# Core 1D FFT (invert = false -> forward e^{-2pi i kn/N}, invert = true -> inverse / N)
+`fftCore = { ComplexArr`x * Bool`invert ~>> ComplexArr :
+  `n = x.len;
+  `twoPi = 2.0 × 3.14159265358979323846;
+  `sgn = ({ : invert = Bool.true; 1.0 } ~ { : 0.0 - 1.0 })(unit);
+  ({ : n <= 1; x } ~
+   { : isPow2(n) = Bool.true;
+     # Iterative Cooley-Tukey Radix-2 FFT with bit-reversal permutation
+     `re = local(Any, f64New(n, 0.0));
+     `im = local(Any, f64New(n, 0.0));
+     # Compute log2(n)
+     `bits = local Nat 0;
+     `tmp = local(Nat, n);
+     `bL = { : ({ : tmp.get <= 1; unit } ~ { : tmp := bitShr(tmp.get, 1); bits +:= 1; bL() })(unit) };
+     bL();
+     `nb = bits.get;
+
+     # Bit-reverse copy
+     `i = local Nat 0;
+     `brL = { :
+       ({ : i.get >= n; unit } ~
+        { :
+          `rev = local Nat 0;
+          `v = local(Nat, i.get);
+          `b = local Nat 0;
+          `rL = { :
+            ({ : b.get >= nb; unit } ~
+             { : rev := bitOr(bitShl(rev.get, 1), bitAnd(v.get, 1)); v := bitShr(v.get, 1); b +:= 1; rL() })(unit)
+          };
+          rL();
+          re := f64Set(re.get, rev.get, f64Get(x.re, i.get));
+          im := f64Set(im.get, rev.get, f64Get(x.im, i.get));
+          i +:= 1; brL()
+        })(unit)
+     };
+     brL();
+
+     # Butterfly stages: size = 2, 4, 8, ..., n
+     `sz = local Nat 2;
+     `sL = { :
+       ({ : sz.get > n; unit } ~
+        { :
+          `half = bitShr(sz.get, 1);
+          `angStep = sgn × floatDiv(twoPi, intToFloat(sz.get));
+          `wStepRe = mathCos(angStep);
+          `wStepIm = mathSin(angStep);
+          `base = local Nat 0;
+          `stL = { :
+            ({ : base.get >= n; unit } ~
+             { :
+               `wRe = local(Float64, 1.0);
+               `wIm = local(Float64, 0.0);
+               `j = local Nat 0;
+               `jL = { :
+                 ({ : j.get >= half; unit } ~
+                  { :
+                    `idx1 = base.get + j.get;
+                    `idx2 = idx1 + half;
+                    `uRe = f64Get(re.get, idx1); `uIm = f64Get(im.get, idx1);
+                    `vRe0 = f64Get(re.get, idx2); `vIm0 = f64Get(im.get, idx2);
+                    `tRe = wRe.get × vRe0 - wIm.get × vIm0;
+                    `tIm = wRe.get × vIm0 + wIm.get × vRe0;
+                    re := f64Set(re.get, idx1, uRe + tRe);
+                    im := f64Set(im.get, idx1, uIm + tIm);
+                    re := f64Set(re.get, idx2, uRe - tRe);
+                    im := f64Set(im.get, idx2, uIm - tIm);
+                    `nwRe = wRe.get × wStepRe - wIm.get × wStepIm;
+                    `nwIm = wRe.get × wStepIm + wIm.get × wStepRe;
+                    wRe := nwRe; wIm := nwIm;
+                    j +:= 1; jL()
+                  })(unit)
+               };
+               jL();
+               base +:= sz.get; stL()
+             })(unit)
+          };
+          stL();
+          sz := bitShl(sz.get, 1); sL()
+        })(unit)
+     };
+     sL();
+     `outRe = ({ : invert = Bool.true; f64Scale(re.get, floatDiv(1.0, intToFloat(n))) } ~ { : re.get })(unit);
+     `outIm = ({ : invert = Bool.true; f64Scale(im.get, floatDiv(1.0, intToFloat(n))) } ~ { : im.get })(unit);
+     @<ComplexArr : len = n; re = outRe; im = outIm;>
+   } ~
+   { :
+     # Exact O(N^2) DFT fallback for arbitrary non-power-of-2 lengths
+     `outRe = local(Any, f64New(n, 0.0));
+     `outIm = local(Any, f64New(n, 0.0));
+     `scale = ({ : invert = Bool.true; floatDiv(1.0, intToFloat(n)) } ~ { : 1.0 })(unit);
+     `k = local Nat 0;
+     `kL = { :
+       ({ : k.get >= n; unit } ~
+        { :
+          `sr = local(Float64, 0.0); `si = local(Float64, 0.0);
+          `m = local Nat 0;
+          `mL = { :
+            ({ : m.get >= n; unit } ~
+             { :
+               `ang = sgn × floatDiv(twoPi × intToFloat(k.get × m.get), intToFloat(n));
+               `c = mathCos(ang); `s = mathSin(ang);
+               `xr = f64Get(x.re, m.get); `xi = f64Get(x.im, m.get);
+               sr := sr.get + (xr × c - xi × s);
+               si := si.get + (xr × s + xi × c);
+               m +:= 1; mL()
+             })(unit)
+          };
+          mL();
+          outRe := f64Set(outRe.get, k.get, sr.get × scale);
+          outIm := f64Set(outIm.get, k.get, si.get × scale);
+          k +:= 1; kL()
+        })(unit)
+     };
+     kL();
+     @<ComplexArr : len = n; re = outRe.get; im = outIm.get;>
+   })(unit)
+};
+
+`fft  = { ComplexArr`x ~>> ComplexArr : fftCore(x, Bool.false) };
+`ifft = { ComplexArr`x ~>> ComplexArr : fftCore(x, Bool.true) };
+
+# Real-input FFT: accepts TensorVal (1D) or List(Float64)
+`rfft = { Any`xIn ~>> ComplexArr :
+  `rArr = ({ : isTensorVal(xIn) = Bool.true; asF64Arr(xIn.data) } ~ { : asF64Arr(xIn) })(unit);
+  `n = rArr.length;
+  fft(@<ComplexArr : len = n; re = rArr; im = f64New(n, 0.0);>)
+};
+
+`fftAbs = { ComplexArr`x ~>> TensorVal :
+  `n = x.len;
+  `out = local(Any, f64New(n, 0.0));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `rr = f64Get(x.re, i.get); `ii = f64Get(x.im, i.get);
+       out := f64Set(out.get, i.get, mathSqrt(rr × rr + ii × ii));
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  @<TensorVal : shape = [n]; variance = ["up"]; data = out.get;>
+};
+
+`fftPowerSpectrum = { Any`xIn ~>> TensorVal :
+  `c = ({ : isComplexArr(xIn) = Bool.true; xIn } ~ { : rfft(xIn) })(unit);
+  `n = c.len;
+  `invN2 = floatDiv(1.0, intToFloat(n × n));
+  `out = local(Any, f64New(n, 0.0));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `rr = f64Get(c.re, i.get); `ii = f64Get(c.im, i.get);
+       out := f64Set(out.get, i.get, (rr × rr + ii × ii) × invN2);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  @<TensorVal : shape = [n]; variance = ["up"]; data = out.get;>
+};
+
+# Standard FFT frequency bins [0, 1, ..., n/2-1, -n/2, ..., -1] / (n * dt)
+`fftFreq = { Nat`n * Any`dtVal ~>> TensorVal :
+  `dt = cfToFloat(dtVal);
+  `invT = floatDiv(1.0, intToFloat(n) × dt);
+  `half = bitShr(n, 1);
+  `out = local(Any, f64New(n, 0.0));
+  `k = local Nat 0;
+  `loop = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       `fk = ({ : k.get < half; intToFloat(k.get) } ~ { : intToFloat(k.get) - intToFloat(n) })(unit);
+       out := f64Set(out.get, k.get, fk × invT);
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  @<TensorVal : shape = [n]; variance = ["up"]; data = out.get;>
+};
+
+# Fast O(N log N) linear convolution of two real 1D signals (zero-padded to next power of 2!)
+`fftConvolve = { Any`aIn * Any`bIn ~>> TensorVal :
+  `a = ({ : isTensorVal(aIn) = Bool.true; asF64Arr(aIn.data) } ~ { : asF64Arr(aIn) })(unit);
+  `b = ({ : isTensorVal(bIn) = Bool.true; asF64Arr(bIn.data) } ~ { : asF64Arr(bIn) })(unit);
+  `na = a.length; `nb = b.length;
+  `outLen = na + nb - 1;
+  `nPad = local Nat 1;
+  `pL = { : ({ : nPad.get >= outLen; unit } ~ { : nPad := bitShl(nPad.get, 1); pL() })(unit) };
+  pL();
+  `np = nPad.get;
+  `pa = local(Any, f64New(np, 0.0));
+  `pb = local(Any, f64New(np, 0.0));
+  `ia = local Nat 0;
+  `aL = { : ({ : ia.get >= na; unit } ~ { : pa := f64Set(pa.get, ia.get, f64Get(a, ia.get)); ia +:= 1; aL() })(unit) };
+  aL();
+  `ib = local Nat 0;
+  `bL = { : ({ : ib.get >= nb; unit } ~ { : pb := f64Set(pb.get, ib.get, f64Get(b, ib.get)); ib +:= 1; bL() })(unit) };
+  bL();
+  `fa = fft(@<ComplexArr : len = np; re = pa.get; im = f64New(np, 0.0);>);
+  `fb = fft(@<ComplexArr : len = np; re = pb.get; im = f64New(np, 0.0);>);
+  `pr = local(Any, f64New(np, 0.0));
+  `pi = local(Any, f64New(np, 0.0));
+  `k = local Nat 0;
+  `mL = { :
+    ({ : k.get >= np; unit } ~
+     { :
+       `ar = f64Get(fa.re, k.get); `ai = f64Get(fa.im, k.get);
+       `br = f64Get(fb.re, k.get); `bi = f64Get(fb.im, k.get);
+       pr := f64Set(pr.get, k.get, ar × br - ai × bi);
+       pi := f64Set(pi.get, k.get, ar × bi + ai × br);
+       k +:= 1; mL()
+     })(unit)
+  };
+  mL();
+  `inv = ifft(@<ComplexArr : len = np; re = pr.get; im = pi.get;>);
+  @<TensorVal : shape = [outLen]; variance = ["up"]; data = f64Slice(inv.re, 0, outLen);>
+};
+
+# Exact Periodic Spectral Derivative d^m u / dx^m on [0, L) via FFT (exponential accuracy!)
+`spectralDeriv = { Any`uIn * Any`lVal * Nat`order ~>> TensorVal :
+  `u = ({ : isTensorVal(uIn) = Bool.true; asF64Arr(uIn.data) } ~ { : asF64Arr(uIn) })(unit);
+  `n = u.length;
+  `L = cfToFloat(lVal);
+  `twoPiOverL = floatDiv(2.0 × 3.14159265358979323846, L);
+  `half = bitShr(n, 1);
+  `uh = fft(@<ComplexArr : len = n; re = u; im = f64New(n, 0.0);>);
+  `dr = local(Any, f64New(n, 0.0));
+  `di = local(Any, f64New(n, 0.0));
+  `k = local Nat 0;
+  `loop = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       # Zero Nyquist mode for odd derivatives (standard spectral rule!)
+       `isNyqOdd = ({ : n = 2 × half; k.get = half; intMod(order, 2) = 1; Bool.true } ~ { : Bool.false })(unit);
+       ({ : isNyqOdd = Bool.true; unit } ~
+        { :
+          `kf = ({ : k.get <= half; intToFloat(k.get) } ~ { : intToFloat(k.get) - intToFloat(n) })(unit);
+          `w = kf × twoPiOverL;
+          `wm = mathPow(w, intToFloat(order));
+          `r4 = intMod(order, 4);
+          `ur = f64Get(uh.re, k.get); `ui = f64Get(uh.im, k.get);
+          # Multiply (ur + i*ui) by (i^order * w^order)
+          (`nr, `ni) = ({ : r4 = 0; (wm × ur, wm × ui) } ~
+                        { : r4 = 1; (0.0 - wm × ui, wm × ur) } ~
+                        { : r4 = 2; (0.0 - wm × ur, 0.0 - wm × ui) } ~
+                        { : (wm × ui, 0.0 - wm × ur) })(unit);
+          dr := f64Set(dr.get, k.get, nr);
+          di := f64Set(di.get, k.get, ni)
+        })(unit);
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  `out = ifft(@<ComplexArr : len = n; re = dr.get; im = di.get;>);
+  @<TensorVal : shape = [n]; variance = ["up"]; data = out.re;>
+};
+
+# Pseudospectral 1D Viscous Burgers' Equation: u_t + u u_x = nu u_xx on [0, L) via FFT + RK4!
+`spectralBurgersSolve = { TensorVal`u0 * Any`lVal * Any`nuVal * Any`dtVal * Nat`nSteps ~>> TensorVal :
+  `n = u0.shape.at(0);
+  `nu = cfToFloat(nuVal);
+  `dt = cfToFloat(dtVal);
+  `rhs = { Any`uArr ~>> Any :
+    `uT = @<TensorVal : shape = [n]; variance = ["up"]; data = uArr;>;
+    `ux = asF64Arr(spectralDeriv(uT, lVal, 1).data);
+    `uxx = asF64Arr(spectralDeriv(uT, lVal, 2).data);
+    `out = local(Any, f64New(n, 0.0));
+    `i = local Nat 0;
+    `iL = { :
+      ({ : i.get >= n; unit } ~
+       { :
+         `ui = f64Get(uArr, i.get);
+         out := f64Set(out.get, i.get, nu × f64Get(uxx, i.get) - ui × f64Get(ux, i.get));
+         i +:= 1; iL()
+       })(unit)
+    };
+    iL();
+    out.get
+  };
+  `u = local(Any, asF64Arr(u0.data));
+  `st = local Nat 0;
+  `sL = { :
+    ({ : st.get >= nSteps; unit } ~
+     { :
+       `w0 = u.get;
+       `k1 = rhs(w0);
+       `k2 = rhs(f64Axpy(0.5 × dt, k1, w0));
+       `k3 = rhs(f64Axpy(0.5 × dt, k2, w0));
+       `k4 = rhs(f64Axpy(dt, k3, w0));
+       `sumK = f64Add(f64Add(k1, f64Scale(k2, 2.0)), f64Add(f64Scale(k3, 2.0), k4));
+       u := f64Axpy(floatDiv(dt, 6.0), sumK, w0);
+       st +:= 1; sL()
+     })(unit)
+  };
+  sL();
+  @<TensorVal : shape = [n]; variance = ["up"]; data = u.get;>
+};
+
+# Separable 2D FFT / IFFT on flat row-major nr x nc arrays
+`fft2DCore = { ComplexArr`x * Nat`nr * Nat`nc * Bool`invert ~>> ComplexArr :
+  (x.len == nr × nc) = Bool.true;
+  `tmpRe = local(Any, f64New(nr × nc, 0.0));
+  `tmpIm = local(Any, f64New(nr × nc, 0.0));
+  # Row transforms
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get >= nr; unit } ~
+     { :
+       `row = fftCore(@<ComplexArr : len = nc; re = f64Slice(x.re, r.get × nc, (r.get + 1) × nc); im = f64Slice(x.im, r.get × nc, (r.get + 1) × nc);>, invert);
+       `c = local Nat 0;
+       `cL = { :
+         ({ : c.get >= nc; unit } ~
+          { :
+            tmpRe := f64Set(tmpRe.get, r.get × nc + c.get, f64Get(row.re, c.get));
+            tmpIm := f64Set(tmpIm.get, r.get × nc + c.get, f64Get(row.im, c.get));
+            c +:= 1; cL()
+          })(unit)
+       };
+       cL();
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  # Column transforms
+  `outRe = local(Any, f64New(nr × nc, 0.0));
+  `outIm = local(Any, f64New(nr × nc, 0.0));
+  `c2 = local Nat 0;
+  `c2L = { :
+    ({ : c2.get >= nc; unit } ~
+     { :
+       `colR = local(Any, f64New(nr, 0.0));
+       `colI = local(Any, f64New(nr, 0.0));
+       `r2 = local Nat 0;
+       `r2L = { :
+         ({ : r2.get >= nr; unit } ~
+          { :
+            colR := f64Set(colR.get, r2.get, f64Get(tmpRe.get, r2.get × nc + c2.get));
+            colI := f64Set(colI.get, r2.get, f64Get(tmpIm.get, r2.get × nc + c2.get));
+            r2 +:= 1; r2L()
+          })(unit)
+       };
+       r2L();
+       `ft = fftCore(@<ComplexArr : len = nr; re = colR.get; im = colI.get;>, invert);
+       `r3 = local Nat 0;
+       `r3L = { :
+         ({ : r3.get >= nr; unit } ~
+          { :
+            outRe := f64Set(outRe.get, r3.get × nc + c2.get, f64Get(ft.re, r3.get));
+            outIm := f64Set(outIm.get, r3.get × nc + c2.get, f64Get(ft.im, r3.get));
+            r3 +:= 1; r3L()
+          })(unit)
+       };
+       r3L();
+       c2 +:= 1; c2L()
+     })(unit)
+  };
+  c2L();
+  @<ComplexArr : len = nr × nc; re = outRe.get; im = outIm.get;>
+};
+
+`fft2D  = { ComplexArr`x * Nat`nr * Nat`nc ~>> ComplexArr : fft2DCore(x, nr, nc, Bool.false) };
+`ifft2D = { ComplexArr`x * Nat`nr * Nat`nc ~>> ComplexArr : fft2DCore(x, nr, nc, Bool.true) };
+
+%^export all

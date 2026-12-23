@@ -404,4 +404,43 @@
 `diskNeumannEigenmodes = $builtin.diskNeumannEigenmodes;
 `naca4Airfoil         = $builtin.naca4Airfoil;
 
+# --- Phase 5: FFT & Spectral Methods, Exact-AD Optimization, Statistics & HMC ---
+`complexArr           = $builtin.complexArr;
+`fft                  = $builtin.fft;
+`ifft                 = $builtin.ifft;
+`rfft                 = $builtin.rfft;
+`fftAbs               = $builtin.fftAbs;
+`fftPowerSpectrum     = $builtin.fftPowerSpectrum;
+`fftFreq              = $builtin.fftFreq;
+`fftConvolve          = $builtin.fftConvolve;
+`spectralDeriv        = $builtin.spectralDeriv;
+`spectralBurgersSolve = $builtin.spectralBurgersSolve;
+`fft2D                = $builtin.fft2D;
+`ifft2D               = $builtin.ifft2D;
+`bisectRoot           = $builtin.bisectRoot;
+`brentRoot            = $builtin.brentRoot;
+`newtonRoot1D         = $builtin.newtonRoot1D;
+`newtonSystem         = $builtin.newtonSystem;
+`bfgsMinimize         = $builtin.bfgsMinimize;
+`lbfgsMinimize        = $builtin.lbfgsMinimize;
+`nelderMeadMinimize   = $builtin.nelderMeadMinimize;
+`levenbergMarquardt   = $builtin.levenbergMarquardt;
+`rngNext              = $builtin.rngNext;
+`rngNormal            = $builtin.rngNormal;
+`rngUniformVec        = $builtin.rngUniformVec;
+`rngNormalVec         = $builtin.rngNormalVec;
+`statMean             = $builtin.statMean;
+`statVar              = $builtin.statVar;
+`statStd              = $builtin.statStd;
+`statCov              = $builtin.statCov;
+`statCorr             = $builtin.statCorr;
+`statErf              = $builtin.statErf;
+`logGamma             = $builtin.logGamma;
+`normalPdf            = $builtin.normalPdf;
+`normalCdf            = $builtin.normalCdf;
+`gammaLogPdf          = $builtin.gammaLogPdf;
+`olsFit               = $builtin.olsFit;
+`mhSample             = $builtin.mhSample;
+`hmcSample            = $builtin.hmcSample;
+
 %^export all

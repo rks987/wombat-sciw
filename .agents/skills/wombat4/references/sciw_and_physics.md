@@ -1,89 +1,58 @@
 # Scientific Wombat (`sciw.wh`), Exact Physics Algebras & Literate PDFs
 
 Include `%/include wlib/sciw.wh` (using the relative path from your `.w` file)
-to enable Julia/Fortran-style operators (`+`, `-`, `*`, `/`, `\`, `^`, unary `-`)
-with single-rounding repeating chains while preserving `Type * Type`.
+to enable Julia/Fortran-style operators (`+`, `-`, `*`, `/`, `\`, `^`, unary `-`, `⋆`, `⊕`, `∧`, `∨`, `·`, `⌋`, `⌊`, `⊗`, `>>>`, `†`, `ᵀ`)
+with single-rounding repeating chains while preserving Wombat4's core type system.
 
-> **Name collision tip:** `sciw.wh` binds `e1, e2, e3, I3` (`VGA3`), `pi`, `e`,
-> and lowercase SI units `m, kg, s, Hz, ...` (while single-capital SI symbols
-> live in `SI.N, SI.J, SI.K, SI.A, SI.V`). Avoid re-declaring `` `e1 `` or
-> `` `Hz `` in the same top-level scope — use `g1..g12`, `H_z`, etc.
+> **Tips for `.w` files including `sciw.wh`:**
+> - `sciw.wh` binds `e1, e2, e3, I3` (`VGA3`), `pi`, `e`, and lowercase SI units `m, kg, s, Hz, ...` (capital SI symbols live in `SI.N, SI.J, SI.K, SI.A, SI.V`).
+> - Because `*` is overridden to `sciwMulDiv`, write multi-argument closures in `.w` files with untyped tuple destructuring `{ : (`a, `b) = $; ... }`.
+> - Use `<?`, `>?`, `<=?`, `>=?`, `==` inside `allTrue([...])` (core `<`/`>` are fail-or-left).
+> - Avoid scientific-notation literals (`1e-12`); use `0.000000000001` or `mathPow(10.0, -12.0)`.
 
-## 1. Vectors, Matrices & Variance-Tracked Tensors
+## 1. Dense/Sparse Linear Algebra, Tensors & Intervals (`linalg.wh`, `interval.wh`)
 
-```wombat
-`A = mat([[3.0, 1.0], [1.0, 2.0]]);
-`b = vec([9.0, 8.0]);
-`x = A \ b;                 # Linear solve A * x = b
-`d = det(A);
-`Ainv = inv(A);
-`AT = Aᵀ;                   # Transpose (postfix)
-`u = covec([1.0, 2.0]);
-`dp = u * b;                # Natural dual pairing (down * up -> scalar)
-`T = A ⊗ b;                 # Outer/tensor product
-`c = einsum("ij,j->i", A, b);
-```
-- `vec` has `"up"` (contravariant) variance; `covec` has `"down"` (covariant).
-- `raiseIdx(gInv, T, ax)`, `lowerIdx(g, T, ax)`, `contract(T, ax1, ax2)` enforce
-  metric variance honesty; `SymTensor` / `AltTensor` check symmetry.
+- Dense C99 `Float64Array` backed: `vec`, `covec`, `mat`, `eye`, `zeros`, `tensor`, `A \ b`, `det`, `inv`, `Aᵀ`, `trace`, `dot`, `norm`, `cholesky`, `qr`, `eigSym`, `svd`.
+- Variance-tracked rank-$(p,q)$ tensors: `contract`, `raiseIdx`, `lowerIdx`, `einsum("ij,jk->ik", A, B)`, `SymTensor`, `AltTensor`.
+- Sparse CSR & Krylov: `sparseCSR`, `sparseFromDense`, `sparseToDense`, `sparseTranspose`, `spmv`, `cgSolve`, `bicgstabSolve`.
+- Outward-rounded intervals: `ivMake`, `ivPoint`, `ivMid`, `ivRad`, `ivWidth`, `ivContains`, `ivSubset`, `ivHull`, `ivInter` (compose with arithmetic, transcendentals, and SI units).
 
-## 2. Real Geometric Algebra `Cl(p, q, r)` & Matrix/Tensor Bridge
+## 2. Generalized Metric Spaces & Geometric Algebra (`space.wh`, `ga.wh`, `ga_ext.wh`)
 
-- Named algebras: `VGA2`, `VGA3`, `STA`, `PGA2`, `PGA3`, `CGA3`, or custom `Cl(p, q, r)`.
-- Operators: `*` geometric product, `∧` wedge, `∨` regressive/vee, `·` inner,
-  `⌋`/`⌊` left/right contraction, `>>>` versor sandwich ($R x R^{-1}$), `†` reverse.
-- Bivector exponentiation: `` `R = exp(-0.5 * theta * (e1 ∧ e2)); R >>> e1 ``
-- Bridge: `toVec`, `fromVec`, `outermorphism(A, M)`, `toMatrix(R)`, `fromMatrix(Q)`,
-  `toLeftMatrix(M)`, `multivectorToTensor(M, k)`, `tensorToMultivector(T, alg)`.
+- Spaces: `sigSpace`, `diagSpace`, non-diagonal `metricSpace(G)`, `cgaNullSpace(n)`, `dualSpace`, `⊕`, `motherSpace`, `flatVec`, `sharpCovec`, `subspaceEmbed`.
+- Algebras: `VGA2`, `VGA3`, `STA`, `PGA2`, `PGA3`, `CGA3`, `Cl(p,q,r)`, exact $\mathbb{Q}[i]$ `ClC(p,q,r)` (`Cl11_1`, `STAC`), `SpaceMV` (`makeSpaceAlg`, `cgaNullPoint`).
+- Ops: `*`, `∧`, `∨`, `·`, `⌋`, `⌊`, `>>>`, `†`, `⋆` (`hodge`), `exp`, `log`, `sqrt`, `sin`, `cos`, `factorize`, `outermorphism`, `toMatrix`, `fromMatrix`, `multivectorToTensor`, `tensorToMultivector`, simplicial chains (`simplex`, `boundary`, `coboundary`, `chainPair`).
 
-## 3. Torsors & Dimensional SI Units
+## 3. AD, Levi-Civita Field $\mathcal{R}$, CAS, Exterior Calculus, ODEs & Units
 
-- Affine points: `P = Point([1.0, 2.0, 3.0])`, `d = Disp([0.5, 0.0, 0.0])`.
-  `P2 - P1` yields `Disp`; `P1 + d` yields `Point`; `P1 + P2` fails cleanly!
-  `PGA3` motors act directly on 3D `Point`s via `M >>> P`.
-- Affine scalars: `TempC(20.0)` (`toKelvin`), `Epoch(100.0)`.
-- Dimensional quantities: `` `v = 10.0 * m / s; `KE = 0.5 * (2.0 * kg) * (v ^ 2); valueIn(KE, SI.J) ``
+- `ad.wh`: `dual`, `deriv`, `gradFwd`, `jacobianFwd`; non-Archimedean Levi-Civita `lcConst`, `lcTerm`, `lcEps`, `lcInf`, `lcCmp`, `lcCoeff`, `lcStdPart`, `lcDeriv`, `lcLimit`, `lcDiracDelta`; differential lenses (`lensCompose`, ...); reverse-mode `revValueAndGrad`, `revGrad`.
+- `cas.wh`: `sym`, `symNum`, `symDiff`, `symSubst`, `symEval`, `symTaylor`, `symToLatex`.
+- `extcalc.wh`: `partialDeriv`, `partialDeriv2` (exact order-3 Levi-Civita polarization), `extDeriv`, `extDeriv2`, `vecDeriv`, `interiorProd`, `lieDeriv`, `codiff`, `hodgeLaplacian`.
+- `ode.wh`: `rk4Stream` (total pure `Stream`), `rk4Solve`, adaptive `rk45Solve`, symplectic `verletSolve`, `lieGroupRK4`.
+- `torsor.wh` & `usq.wh`: `Point`/`Disp`, `TempC`/`Epoch`, 7D SI (`m`, `kg`, `s`, `SI.*`, `valueIn`), and 11D `USQ` (`USQ.SI`, `USQ.Gaussian`, `USQ.Planck`, `usqConvert`, `usqCouplings`).
 
-## 4. Exact $\mathbb{Q}[i]$ Clifford, Lie & Witt Spinor Algebra (`wlib/spec/lie.wh`, `sm.wh`)
+## 4. Differential Geometry, Principal Frame Bundles & Cartan GR (`manifold.wh`, `cartan.wh`)
 
-- `im` is the exact imaginary unit (`im * im == -1`); `conj(z)` conjugates.
-- `ClC(p, q, r)` builds exact $\mathbb{Q}[i]$ Clifford algebras up to dimension **26**
-  (e.g. `Cl11_1 = ClC(11, 1, 0)`, `ClC(25, 1, 0)`).
-  Access basis vectors via `Cl11_1.e1` .. `Cl11_1.e12`, `.vec(k)`, or `.blade([1, 12])`.
-- Lie & spinor ops:
-  - `comm(A, B)` ($AB - BA$), `anticomm(A, B)` ($AB + BA$), `conj(M)` (signature-aware
-    Hermitian adjoint $e_k^\dagger = \epsilon_k e_k$), `isZero(M)`, `allCommute(As, Bs)`.
-  - `wittPair(eA, eB)` returns `{.plus, .minus, .H, .v0}` with exact CAR `anticomm(p.plus, p.minus) == 1`.
-  - `spinorBasis([p1, ..., pm])` generates all $2^m$ minimal-left-ideal spinor eigenstates.
-  - `eigenval(Op, state)` returns exact $\lambda \in \mathbb{Q}[i]$ (fails if not an eigenstate).
-  - `brauerWeylOuter(psi, phi)` computes $\psi \phi^\dagger$.
-  - `gradeBladesSub(vecs, k)` enumerates all $\binom{n}{k}$ grade-$k$ blades.
-- `wlib/spec/sm.wh` pre-builds the 6 Witt pairs `(pt, py, pz, pr, pg, pb)`, `spinors64`,
-  `Gamma10`, `lorentzGens`, `su3Gens`, `su2LGens`, `T3L`, `Y_op`, `Q_op`, `BL_op`, `weyl16L`.
+- `makeChart`, `makeManifold`, `chartTransition`, `chartJacobian`, `pushforward`, `pullback1Form`, `metricAt`, `invMetricAt`.
+- Built-ins: `sphereManifold`, `torusManifold`, `hyperbolicPlane`, `schwarzschildManifold`, `schwarzschildFrameBundle`.
+- Exact AD/Levi-Civita curvature: `christoffelAt`, `riemannAt`, `ricciAt`, `ricciScalarAt`, `einsteinAt`, `kretschmannAt`.
+- Cartan frames & motion: `makeFrameBundle`, `coframeAt`, `cartanSpinConnection` (matrices + $\mathfrak{spin}(p,q)$ bivectors), `cartanTorsionNorm`, `cartanCurvatureFrames`, `geodesicSolve`, `parallelTransport`, `tangentDot`.
 
-## 5. Exact Symbolic String Oscillators, Virasoro, STA-Octonions & $E_7$
+## 5. Simplicial Complexes, DEC / FEEC & PDEs (`mesh.wh`, `pde.wh`)
 
-- `wlib/spec/symbolic.wh`:
-  - `S26 = BosonicString(25, 1)`: `.alpha(mu, n)`, `.L(m, cutoff)`, `vev(op)`, `applyVac(op, state)`.
-  - `V26 = Virasoro(26)`: `.L(m)`, `applyHW(op, state, h)`.
-  - `aCartan(n)`, `aRoots(n)` for $A_n = \mathfrak{su}(n+1)$.
-- `wlib/spec/octonion.wh`: `STAC`, `staOctBasis`, `octMul`, `octConj`, `diracJ0`,
-  `octAssoc`, `octFanoTriples`, `octG2Derivations` (14), `octSU3Derivations` (8).
-- `wlib/spec/e7.wh`: `e7Roots(0)` (126), `e7Cartan(0)` ($\det = 2$), `e7BranchSU8(0)`,
-  `e7Branch3Gen(0)` ($133 = 37 + 3 \times 32$).
+- Meshes: `makeTriMesh`, `gridMesh2D`, `periodicTorusMesh`, `icosphereMesh`, `annulusMesh`, `diskMesh`.
+- Topology & DEC: `eulerChar`, `meshBettiNumbers`, `decD0`/`1`, `decStar0`/`1`/`2`, `decCodiff1`/`2`, `decLaplacian0`, `decHodgeDecompose`.
+- PDEs: `decPoissonSolve`, `decHeatSolve`, `decWaveSolve`, `decMaxwellSolve`, `decNavierStokes2D`.
 
-## 6. Literate Wombat4 (`--literate`)
+## 6. Vector SVG Plotting, FFT, Exact-AD Optimization & HMC (`plot.wh`, `curves.wh`, `fft.wh`, `optim.wh`, `stats.wh`)
 
-Prefix LaTeX prose/directives with `#%` (valid anywhere in a `.w` file, even before `%/include`):
-- `#% @title ...`, `#% @author ...`, `#% @date ...`
-- `#% @hide` / `#% @show` — hide boilerplate code blocks while still executing them
-- `#% @eval <LaTeX label> = <var>` — insert live-computed display equation
-- `#% @verify <LaTeX claim> : <bool_var>` — **aborts build if `<bool_var>` is not `true`!**
-- `#% @table Col1 | Col2 | ... : <list_var>` — render live Wombat `List` of tuples/records
-- Inline `@{var}` inside `#%` prose lines interpolates live LaTeX values.
+- Plotting: `plotLines2D`, `plotCurveWithArrows2D`, `plotStream2D`, `plotMesh2D`, `plotLines3D`, `plotWireframe3D`, `plotMesh3D`, `plotStream3D`, `plotSurfaceStream3D`, `plotScene3D`, `plotGrid`, `savePlot`.
+- Curves/Surfaces: `curveGeometry2D`, `planeCurveFromCurvature`, `bishopFrame3D`, `evalSurfaceDiffGeom`, `gaussLinkNumber`, `lieBracket2`, `lieBracket3`, `daRiosEvolve`, `diskNeumannEigenmodes`, `naca4Airfoil`.
+- FFT: `complexArr`, `fft`, `ifft`, `rfft`, `fftAbs`, `fftPowerSpectrum`, `fftFreq`, `fftConvolve`, `spectralDeriv`, `spectralBurgersSolve`, `fft2D`, `ifft2D`.
+- Optimization: `bisectRoot`, `brentRoot`, `newtonRoot1D`, `newtonSystem`, `bfgsMinimize`, `lbfgsMinimize`, `nelderMeadMinimize`, `levenbergMarquardt`.
+- Stats & HMC: `rngNext`, `rngNormal`, `rngUniformVec`, `rngNormalVec`, `statMean`, `statVar`, `statStd`, `statCov`, `statCorr`, `statErf`, `logGamma`, `normalPdf`, `normalCdf`, `gammaLogPdf`, `olsFit`, `mhSample`, `hmcSample`.
 
-Compile to PDF (or standalone `.tex`):
-```bash
-./build/wombat_c literate wlib runtime path/to/paper.w path/to/paper.pdf
-./build/wombat_c tex      wlib runtime path/to/paper.w path/to/paper.tex
-```
+## 7. Exact Physics Algebras & Literate Wombat4 (`--literate`)
+
+- `wlib/spec/{lie,sm,symbolic,octonion,e7}.wh`: `Cl11_1`, `wittPair`, `spinorBasis`, `BosonicString`, `Virasoro`, `STAC`, `octG2Derivations`, `octSU3Derivations`, `e7Roots`, `e7Branch3Gen`.
+- Literate directives (`#%`): `@title`, `@author`, `@date`, `@hide`/`@show`, `@eval <tex> = <var>`, `@verify <tex> : <bool>`, `@table H1 | H2 : <list>`, `@figure <caption_tex> : <plotVar>`, inline `@{var}`.

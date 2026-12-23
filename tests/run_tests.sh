@@ -116,6 +116,22 @@ else
   fail "build sciw_phase4_verify.w" "$out"
 fi
 
+if out="$("$BIN" -I "$SCIW_WLIB" check "$CORE_WLIB" examples/sciw_phase5_verify.w 2>&1)"; then
+  assert_contains "check examples/sciw_phase5_verify.w" "$out" "check OK"
+else
+  fail "check examples/sciw_phase5_verify.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" build-c "$CORE_WLIB" "$CORE_RT" examples/sciw_phase5_verify.w "$TMPD/sciw_phase5" 2>&1)"; then
+  if p5_out="$("$TMPD/sciw_phase5" 2>&1)"; then
+    assert_contains "sciw_phase5_verify.w passes all 7 Phase 5 pillars" "$p5_out" "PHASE_5_ALL_7_PILLARS_PASSED"
+  else
+    fail "run sciw_phase5_verify.w" "$p5_out"
+  fi
+else
+  fail "build sciw_phase5_verify.w" "$out"
+fi
+
 if out="$("$BIN" -I "$SCIW_WLIB" verify-laws "$CORE_WLIB" tests/laws 2>&1)"; then
   assert_contains "verify-laws tests/laws (0 holes + Mini-TLC)" "$out" "[laws] OK"
 else
@@ -126,7 +142,7 @@ if [ "${WOMBAT_TEST_QUICK:-0}" = "1" ]; then
   echo "=== 2. Literate Physics PDFs (skipped via WOMBAT_TEST_QUICK=1) ==="
 else
   MAX_JOBS="${WOMBAT_JOBS:-3}"
-  echo "=== 2. Live-Verified Literate Physics PDFs (9 papers, max $MAX_JOBS concurrent) ==="
+  echo "=== 2. Live-Verified Literate Physics PDFs (10 papers, max $MAX_JOBS concurrent) ==="
   PAPERS=(
     examples/clifford11_1_witt_demo.w
     examples/clifford11_1_geometry.w
@@ -137,6 +153,7 @@ else
     examples/cartan_schwarzschild_gr.w
     examples/dec_maxwell_navier_stokes.w
     examples/reed_dga_plots.w
+    examples/spectral_optim_hmc.w
   )
   PIDS=()
   for idx in "${!PAPERS[@]}"; do

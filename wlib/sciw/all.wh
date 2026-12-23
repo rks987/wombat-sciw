@@ -22,6 +22,9 @@
 %/include pde.wh
 %/include plot.wh
 %/include curves.wh
+%/include fft.wh
+%/include optim.wh
+%/include stats.wh
 %/include torsor.wh
 %/include sym.wh
 %/include oct_e7.wh

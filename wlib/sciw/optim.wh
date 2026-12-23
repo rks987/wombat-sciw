@@ -1,0 +1,574 @@
+# wlib/sciw/optim.wh -- Exact-AD Numerical Optimization, Root-Finding & Nonlinear Least Squares
+#
+# Combines Phase 2 exact forward-mode AD (`deriv`, `gradFwd`, `jacobianFwd`) with unboxed
+# C99 linear algebra (`f64LuSolve`, `f64Dot`, `f64Axpy`):
+#   - 1D Root-Finding: `bisectRoot`, `brentRoot`, exact-AD `newtonRoot1D`
+#   - Multivariate Root-Finding: exact-AD damped `newtonSystem`
+#   - Unconstrained Optimization: exact-AD `bfgsMinimize`, limited-memory `lbfgsMinimize`,
+#     and derivative-free `nelderMeadMinimize`
+#   - Nonlinear Least Squares: exact-AD `levenbergMarquardt`
+
+%^package wombat.sciw.optim
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+%^import wombat.sciw.ad
+
+# =========================================================================
+# 1. 1D Root-Finding: Bisection, Brent's Method & Exact-AD Newton-Raphson
+# =========================================================================
+
+`bisectRoot = { Any`f * Any`aVal * Any`bVal * Any`tolVal * Nat`maxIter ~>> Float64 :
+  `a = local(Float64, cfToFloat(aVal));
+  `b = local(Float64, cfToFloat(bVal));
+  `tol = cfToFloat(tolVal);
+  `fa = local(Float64, cfToFloat(f(a.get)));
+  `it = local Nat 0;
+  `loop = { :
+    ({ : it.get >= maxIter; unit } ~
+     { : mathAbs(b.get - a.get) <= tol; unit } ~
+     { :
+       `m = 0.5 × (a.get + b.get);
+       `fm = cfToFloat(f(m));
+       ({ : mathAbs(fm) <= tol; a := m; b := m } ~
+        { : fa.get × fm < 0.0; b := m } ~
+        { : a := m; fa := fm })(unit);
+       it +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  0.5 × (a.get + b.get)
+};
+
+# Brent's bracketed superlinear root finder (inverse quadratic + secant + bisection safeguard)
+`brentRoot = { Any`f * Any`aVal * Any`bVal * Any`tolVal * Nat`maxIter ~>> Float64 :
+  `a = local(Float64, cfToFloat(aVal));
+  `b = local(Float64, cfToFloat(bVal));
+  `tol = cfToFloat(tolVal);
+  `fa = local(Float64, cfToFloat(f(a.get)));
+  `fb = local(Float64, cfToFloat(f(b.get)));
+  `c = local(Float64, a.get);
+  `fc = local(Float64, fa.get);
+  `d = local(Float64, b.get - a.get);
+  `e = local(Float64, d.get);
+  `it = local Nat 0;
+  `loop = { :
+    ({ : it.get >= maxIter; unit } ~
+     { : mathAbs(fb.get) <= tol; unit } ~
+     { : mathAbs(b.get - a.get) <= tol; unit } ~
+     { :
+       ({ : fb.get × fc.get > 0.0; c := a.get; fc := fa.get; d := b.get - a.get; e := d.get } ~ { : unit })(unit);
+       ({ : mathAbs(fc.get) < mathAbs(fb.get);
+          a := b.get; b := c.get; c := a.get;
+          fa := fb.get; fb := fc.get; fc := fa.get
+        } ~ { : unit })(unit);
+       `m = 0.5 × (c.get - b.get);
+       ({ : mathAbs(m) <= tol; it := maxIter } ~
+        { :
+          `useInterp = ({ : mathAbs(e.get) >= tol; mathAbs(fa.get) > mathAbs(fb.get); Bool.true } ~ { : Bool.false })(unit);
+          ({ : useInterp = Bool.true;
+             `s = floatDiv(fb.get, fa.get);
+             (`p0, `q0) = ({ : mathAbs(a.get - c.get) <= 0.00000000000001;
+                             (2.0 × m × s, 1.0 - s)
+                           } ~
+                           { :
+                             `q1 = floatDiv(fa.get, fc.get);
+                             `r1 = floatDiv(fb.get, fc.get);
+                             (s × (2.0 × m × q1 × (q1 - r1) - (b.get - a.get) × (r1 - 1.0)),
+                              (q1 - 1.0) × (r1 - 1.0) × (s - 1.0))
+                           })(unit);
+             `p = ({ : p0 > 0.0; p0 } ~ { : 0.0 - p0 })(unit);
+             `q = ({ : p0 > 0.0; 0.0 - q0 } ~ { : q0 })(unit);
+             `cond1 = 2.0 × p < 3.0 × m × q - mathAbs(tol × q);
+             `cond2 = 2.0 × p < mathAbs(e.get × q);
+             ({ : cond1; cond2;
+                e := d.get;
+                d := floatDiv(p, q)
+              } ~
+              { : d := m; e := m })(unit)
+           } ~
+           { : d := m; e := m })(unit);
+          a := b.get; fa := fb.get;
+          `step = ({ : mathAbs(d.get) > tol; d.get } ~ { : m > 0.0; tol } ~ { : 0.0 - tol })(unit);
+          b := b.get + step;
+          fb := cfToFloat(f(b.get));
+          it +:= 1
+        })(unit);
+       loop()
+     })(unit)
+  };
+  loop();
+  b.get
+};
+
+`newtonRoot1D = { Any`f * Any`x0Val * Any`tolVal * Nat`maxIter ~>> Float64 :
+  `x = local(Float64, cfToFloat(x0Val));
+  `tol = cfToFloat(tolVal);
+  `it = local Nat 0;
+  `loop = { :
+    ({ : it.get >= maxIter; unit } ~
+     { :
+       `fx = cfToFloat(f(x.get));
+       ({ : mathAbs(fx) <= tol; it := maxIter } ~
+        { :
+          `dfx = deriv(f, x.get);
+          ({ : mathAbs(dfx) <= 0.000000000000001; it := maxIter } ~
+           { :
+             `dx = floatDiv(fx, dfx);
+             x := x.get - dx;
+             ({ : mathAbs(dx) <= tol; it := maxIter } ~ { : it +:= 1 })(unit)
+           })(unit)
+        })(unit);
+       loop()
+     })(unit)
+  };
+  loop();
+  x.get
+};
+
+# =========================================================================
+# 2. Multivariate Root-Finding: Exact-AD Damped Newton-Raphson System Solver
+# =========================================================================
+
+`newtonSystem = { Any`F * List(Any)`x0 * Any`tolVal * Nat`maxIter ~>> Any :
+  `n = x0.length;
+  `tol = cfToFloat(tolVal);
+  `x = local(Any, listToF64Arr(x0));
+  `it = local Nat 0;
+  `converged = local(Bool, Bool.false);
+  `loop = { :
+    ({ : it.get >= maxIter; unit } ~
+     { :
+       `xs = f64ToList(x.get);
+       `fx = listToF64Arr(F(xs));
+       `fnorm = f64Norm(fx);
+       ({ : fnorm <= tol; converged := Bool.true; it := maxIter } ~
+        { :
+          `J = jacobianFwd(F, xs);
+          (`ok, `step) = f64LuSolve((asF64Arr(J.data), f64Scale(fx, 0.0 - 1.0), n, 1));
+          ({ : ok = Bool.false; it := maxIter } ~
+           { :
+             # Backtracking line search on ||F||
+             `alpha = local(Float64, 1.0);
+             `ls = local Nat 0;
+             `lsL = { :
+               ({ : ls.get >= 12; unit } ~
+                { :
+                  `xTry = f64Axpy(alpha.get, step, x.get);
+                  `fTry = f64Norm(listToF64Arr(F(f64ToList(xTry))));
+                  ({ : fTry < fnorm; unit } ~ { : alpha := 0.5 × alpha.get; ls +:= 1; lsL() })(unit)
+                })(unit)
+             };
+             lsL();
+             x := f64Axpy(alpha.get, step, x.get);
+             it +:= 1
+           })(unit)
+        })(unit);
+       loop()
+     })(unit)
+  };
+  loop();
+  @< :
+    `x = @<TensorVal : shape = [n]; variance = ["up"]; data = x.get;>;
+    `residualNorm = f64Norm(listToF64Arr(F(f64ToList(x.get))));
+    `converged = converged.get;
+    `iters = it.get;
+  >
+};
+
+# =========================================================================
+# 3. Exact-AD BFGS Quasi-Newton Unconstrained Optimizer (with Armijo Backtracking)
+# =========================================================================
+
+`bfgsMinimize = { Any`f * List(Any)`x0 * Any`tolVal * Nat`maxIter ~>> Any :
+  `n = x0.length;
+  `tol = cfToFloat(tolVal);
+  `x = local(Any, listToF64Arr(x0));
+  `fx = local(Float64, cfToFloat(f(f64ToList(x.get))));
+  `g = local(Any, asF64Arr(gradFwd(f, f64ToList(x.get)).data));
+  # Inverse Hessian approximation H = I_n
+  `H = local(Any, asF64Arr(eye(n).data));
+  `it = local Nat 0;
+  `converged = local(Bool, Bool.false);
+
+  `loop = { :
+    ({ : it.get >= maxIter; unit } ~
+     { :
+       `gn = f64Norm(g.get);
+       ({ : gn <= tol; converged := Bool.true; it := maxIter } ~
+        { :
+          # Search direction p = -H * g (reset to -g if not a descent direction)
+          `p0 = f64Scale(f64Gemv((H.get, g.get, n, n)), 0.0 - 1.0);
+          `dg0 = f64Dot(g.get, p0);
+          `p = ({ : dg0 < 0.0; p0 } ~ { : H := asF64Arr(eye(n).data); f64Scale(g.get, 0.0 - 1.0) })(unit);
+          `dg = f64Dot(g.get, p);
+
+          # Armijo backtracking line search
+          `alpha = local(Float64, 1.0);
+          `c1 = 0.0001;
+          `xNew = local(Any, x.get);
+          `fNew = local(Float64, fx.get);
+          `ls = local Nat 0;
+          `lsL = { :
+            ({ : ls.get >= 30; unit } ~
+             { :
+               `xt = f64Axpy(alpha.get, p, x.get);
+               `ft = cfToFloat(f(f64ToList(xt)));
+               ({ : ft <= fx.get + c1 × alpha.get × dg;
+                  xNew := xt; fNew := ft; unit
+                } ~
+                { : alpha := 0.5 × alpha.get; ls +:= 1; lsL() })(unit)
+             })(unit)
+          };
+          lsL();
+
+          `s = f64Sub(xNew.get, x.get);
+          `gNew = asF64Arr(gradFwd(f, f64ToList(xNew.get)).data);
+          `y = f64Sub(gNew, g.get);
+          `sy = f64Dot(s, y);
+
+          # BFGS inverse-Hessian update: H_{k+1} = (I - rho s y^T) H (I - rho y s^T) + rho s s^T
+          ({ : sy > 0.00000000000001;
+             `rho = floatDiv(1.0, sy);
+             `Hy = f64Gemv((H.get, y, n, n));
+             `yHy = f64Dot(y, Hy);
+             `cSS = rho × (1.0 + rho × yHy);
+             `Hnext = local(Any, f64New(n × n, 0.0));
+             `r = local Nat 0;
+             `rL = { :
+               ({ : r.get >= n; unit } ~
+                { :
+                  `sr = f64Get(s, r.get); `Hyr = f64Get(Hy, r.get);
+                  `c = local Nat 0;
+                  `cL = { :
+                    ({ : c.get >= n; unit } ~
+                     { :
+                       `sc = f64Get(s, c.get); `Hyc = f64Get(Hy, c.get);
+                       `hrc = f64Get(H.get, r.get × n + c.get);
+                       `upd = hrc + cSS × sr × sc - rho × (Hyr × sc + sr × Hyc);
+                       Hnext := f64Set(Hnext.get, r.get × n + c.get, upd);
+                       c +:= 1; cL()
+                     })(unit)
+                  };
+                  cL();
+                  r +:= 1; rL()
+                })(unit)
+             };
+             rL();
+             H := Hnext.get
+           } ~ { : unit })(unit);
+
+          x := xNew.get; fx := fNew.get; g := gNew;
+          it +:= 1
+        })(unit);
+       loop()
+     })(unit)
+  };
+  loop();
+  @< :
+    `x = @<TensorVal : shape = [n]; variance = ["up"]; data = x.get;>;
+    `fun = fx.get;
+    `gradNorm = f64Norm(g.get);
+    `converged = converged.get;
+    `iters = it.get;
+  >
+};
+
+# =========================================================================
+# 4. Limited-Memory L-BFGS (O(m*n) Memory Two-Loop Recursion!)
+# =========================================================================
+
+`lbfgsMinimize = { Any`f * List(Any)`x0 * Nat`mHist * Any`tolVal * Nat`maxIter ~>> Any :
+  `n = x0.length;
+  `tol = cfToFloat(tolVal);
+  `x = local(Any, listToF64Arr(x0));
+  `fx = local(Float64, cfToFloat(f(f64ToList(x.get))));
+  `g = local(Any, asF64Arr(gradFwd(f, f64ToList(x.get)).data));
+  `sHist = local List(Any) [];
+  `yHist = local List(Any) [];
+  `rHist = local List(Float64) [];
+  `it = local Nat 0;
+  `converged = local(Bool, Bool.false);
+
+  `loop = { :
+    ({ : it.get >= maxIter; unit } ~
+     { :
+       `gn = f64Norm(g.get);
+       ({ : gn <= tol; converged := Bool.true; it := maxIter } ~
+        { :
+          # L-BFGS two-loop recursion for q = H_k * g_k
+          `kLen = sHist.get.length;
+          `q = local(Any, g.get);
+          `alphas = local List(Float64) [];
+          `iBack = local(Int, kLen - 1);
+          `bL = { :
+            ({ : iBack.get < 0; unit } ~
+             { :
+               `ai = rHist.get.at(iBack.get) × f64Dot(sHist.get.at(iBack.get), q.get);
+               alphas := listAppend(alphas.get, ai);
+               q := f64Axpy(0.0 - ai, yHist.get.at(iBack.get), q.get);
+               iBack := iBack.get - 1; bL()
+             })(unit)
+          };
+          bL();
+          `gamma = ({ : kLen > 0;
+                      `sLast = sHist.get.at(kLen - 1); `yLast = yHist.get.at(kLen - 1);
+                      `yy = f64Dot(yLast, yLast);
+                      ({ : yy > 0.00000000000001; floatDiv(f64Dot(sLast, yLast), yy) } ~ { : 1.0 })(unit)
+                    } ~ { : 1.0 })(unit);
+          `rVec = local(Any, f64Scale(q.get, gamma));
+          `iFwd = local Nat 0;
+          `fL = { :
+            ({ : iFwd.get >= kLen; unit } ~
+             { :
+               `bi = rHist.get.at(iFwd.get) × f64Dot(yHist.get.at(iFwd.get), rVec.get);
+               `ai = alphas.get.at(kLen - 1 - iFwd.get);
+               rVec := f64Axpy(ai - bi, sHist.get.at(iFwd.get), rVec.get);
+               iFwd +:= 1; fL()
+             })(unit)
+          };
+          fL();
+          `p0 = f64Scale(rVec.get, 0.0 - 1.0);
+          `p = ({ : f64Dot(g.get, p0) < 0.0; p0 } ~ { : f64Scale(g.get, 0.0 - 1.0) })(unit);
+          `dg = f64Dot(g.get, p);
+
+          `alpha = local(Float64, 1.0);
+          `xNew = local(Any, x.get);
+          `fNew = local(Float64, fx.get);
+          `ls = local Nat 0;
+          `lsL = { :
+            ({ : ls.get >= 30; unit } ~
+             { :
+               `xt = f64Axpy(alpha.get, p, x.get);
+               `ft = cfToFloat(f(f64ToList(xt)));
+               ({ : ft <= fx.get + 0.0001 × alpha.get × dg; xNew := xt; fNew := ft; unit } ~
+                { : alpha := 0.5 × alpha.get; ls +:= 1; lsL() })(unit)
+             })(unit)
+          };
+          lsL();
+
+          `s = f64Sub(xNew.get, x.get);
+          `gNew = asF64Arr(gradFwd(f, f64ToList(xNew.get)).data);
+          `y = f64Sub(gNew, g.get);
+          `sy = f64Dot(s, y);
+          ({ : sy > 0.00000000000001;
+             sHist := listAppend(sHist.get, s);
+             yHist := listAppend(yHist.get, y);
+             rHist := listAppend(rHist.get, floatDiv(1.0, sy));
+             ({ : sHist.get.length > mHist;
+                sHist := listSlice(sHist.get, 1, sHist.get.length);
+                yHist := listSlice(yHist.get, 1, yHist.get.length);
+                rHist := listSlice(rHist.get, 1, rHist.get.length)
+              } ~ { : unit })(unit)
+           } ~ { : unit })(unit);
+
+          x := xNew.get; fx := fNew.get; g := gNew;
+          it +:= 1
+        })(unit);
+       loop()
+     })(unit)
+  };
+  loop();
+  @< :
+    `x = @<TensorVal : shape = [n]; variance = ["up"]; data = x.get;>;
+    `fun = fx.get;
+    `gradNorm = f64Norm(g.get);
+    `converged = converged.get;
+    `iters = it.get;
+  >
+};
+
+# =========================================================================
+# 5. Derivative-Free Nelder-Mead Simplex Optimizer
+# =========================================================================
+
+`nelderMeadMinimize = { Any`f * List(Any)`x0 * Any`stepVal * Any`tolVal * Nat`maxIter ~>> Any :
+  `n = x0.length;
+  `step = cfToFloat(stepVal);
+  `tol = cfToFloat(tolVal);
+  `x0Arr = listToF64Arr(x0);
+  `simp = local List(Any) [x0Arr];
+  `fvals = local List(Float64) [cfToFloat(f(f64ToList(x0Arr)))];
+  `i0 = local Nat 0;
+  `initL = { :
+    ({ : i0.get >= n; unit } ~
+     { :
+       `v = f64Set(x0Arr, i0.get, f64Get(x0Arr, i0.get) + step);
+       simp := listAppend(simp.get, v);
+       fvals := listAppend(fvals.get, cfToFloat(f(f64ToList(v))));
+       i0 +:= 1; initL()
+     })(unit)
+  };
+  initL();
+
+  `it = local Nat 0;
+  `loop = { :
+    ({ : it.get >= maxIter; unit } ~
+     { :
+       # Find best (iBest), worst (iWorst), second-worst (iSec)
+       `iBest = local Nat 0; `iWorst = local Nat 0; `iSec = local Nat 0;
+       `k = local Nat 1;
+       `fL = { :
+         ({ : k.get > n; unit } ~
+          { :
+            `fk = fvals.get.at(k.get);
+            ({ : fk < fvals.get.at(iBest.get); iBest := k.get } ~ { : unit })(unit);
+            ({ : fk > fvals.get.at(iWorst.get); iWorst := k.get } ~ { : unit })(unit);
+            k +:= 1; fL()
+          })(unit)
+       };
+       fL();
+       iSec := iBest.get;
+       `k2 = local Nat 0;
+       `fL2 = { :
+         ({ : k2.get > n; unit } ~
+          { :
+            ({ : k2.get ≠ iWorst.get; fvals.get.at(k2.get) > fvals.get.at(iSec.get); iSec := k2.get } ~ { : unit })(unit);
+            k2 +:= 1; fL2()
+          })(unit)
+       };
+       fL2();
+
+       `spread = fvals.get.at(iWorst.get) - fvals.get.at(iBest.get);
+       ({ : spread <= tol; it := maxIter } ~
+        { :
+          # Centroid of all vertices except worst
+          `cent = local(Any, f64New(n, 0.0));
+          `j = local Nat 0;
+          `cL = { :
+            ({ : j.get > n; unit } ~
+             { : ({ : j.get ≠ iWorst.get; cent := f64Add(cent.get, simp.get.at(j.get)) } ~ { : unit })(unit); j +:= 1; cL() })(unit)
+          };
+          cL();
+          `cArr = f64Scale(cent.get, floatDiv(1.0, intToFloat(n)));
+          `wArr = simp.get.at(iWorst.get);
+          `xr = f64Add(cArr, f64Sub(cArr, wArr));
+          `fr = cfToFloat(f(f64ToList(xr)));
+          `fb = fvals.get.at(iBest.get);
+          `fs = fvals.get.at(iSec.get);
+          `fw = fvals.get.at(iWorst.get);
+
+          ({ : fr < fb;
+             `xe = f64Add(cArr, f64Scale(f64Sub(xr, cArr), 2.0));
+             `fe = cfToFloat(f(f64ToList(xe)));
+             ({ : fe < fr; simp := listSetAt(simp.get, iWorst.get, xe); fvals := listSetAt(fvals.get, iWorst.get, fe) } ~
+              { : simp := listSetAt(simp.get, iWorst.get, xr); fvals := listSetAt(fvals.get, iWorst.get, fr) })(unit)
+           } ~
+           { : fr < fs;
+             simp := listSetAt(simp.get, iWorst.get, xr);
+             fvals := listSetAt(fvals.get, iWorst.get, fr)
+           } ~
+           { :
+             `xc = ({ : fr < fw; f64Add(cArr, f64Scale(f64Sub(xr, cArr), 0.5)) } ~
+                    { : f64Add(cArr, f64Scale(f64Sub(wArr, cArr), 0.5)) })(unit);
+             `fc = cfToFloat(f(f64ToList(xc)));
+             ({ : fc < ({ : fr < fw; fr } ~ { : fw })(unit);
+                simp := listSetAt(simp.get, iWorst.get, xc);
+                fvals := listSetAt(fvals.get, iWorst.get, fc)
+              } ~
+              { :
+                # Shrink toward best
+                `xb = simp.get.at(iBest.get);
+                `m = local Nat 0;
+                `shL = { :
+                  ({ : m.get > n; unit } ~
+                   { :
+                     ({ : m.get ≠ iBest.get;
+                        `xm = f64Add(xb, f64Scale(f64Sub(simp.get.at(m.get), xb), 0.5));
+                        simp := listSetAt(simp.get, m.get, xm);
+                        fvals := listSetAt(fvals.get, m.get, cfToFloat(f(f64ToList(xm))))
+                      } ~ { : unit })(unit);
+                     m +:= 1; shL()
+                   })(unit)
+                };
+                shL()
+              })(unit)
+           })(unit);
+          it +:= 1
+        })(unit);
+       loop()
+     })(unit)
+  };
+  loop();
+
+  `bestI = local Nat 0;
+  `k3 = local Nat 1;
+  `bL3 = { : ({ : k3.get > n; unit } ~ { : ({ : fvals.get.at(k3.get) < fvals.get.at(bestI.get); bestI := k3.get } ~ { : unit })(unit); k3 +:= 1; bL3() })(unit) };
+  bL3();
+  @< :
+    `x = @<TensorVal : shape = [n]; variance = ["up"]; data = simp.get.at(bestI.get);>;
+    `fun = fvals.get.at(bestI.get);
+    `iters = it.get;
+  >
+};
+
+# =========================================================================
+# 6. Exact-AD Levenberg-Marquardt Nonlinear Least Squares Solver
+#    Minimizes (1/2) ||r(x)||^2 using exact AD Jacobian J(x)!
+# =========================================================================
+
+`levenbergMarquardt = { Any`resFn * List(Any)`x0 * Any`tolVal * Nat`maxIter ~>> Any :
+  `n = x0.length;
+  `tol = cfToFloat(tolVal);
+  `x = local(Any, listToF64Arr(x0));
+  `lam = local(Float64, 0.01);
+  `r = local(Any, listToF64Arr(resFn(f64ToList(x.get))));
+  `cost = local(Float64, 0.5 × f64Dot(r.get, r.get));
+  `it = local Nat 0;
+  `converged = local(Bool, Bool.false);
+
+  `loop = { :
+    ({ : it.get >= maxIter; unit } ~
+     { :
+       `J = jacobianFwd(resFn, f64ToList(x.get));
+       `m = J.shape.at(0);
+       `Jd = asF64Arr(J.data);
+       `Jt = f64Transpose(Jd, m, n);
+       `JtJ = f64Gemm((Jt, Jd, n, m, n));
+       `g = f64Gemv((Jt, r.get, n, m));
+       ({ : f64Norm(g) <= tol; converged := Bool.true; it := maxIter } ~
+        { :
+          # Damped normal equations: (J^T J + lam * diag) delta = -J^T r
+          `A = local(Any, JtJ);
+          `d = local Nat 0;
+          `dL = { :
+            ({ : d.get >= n; unit } ~
+             { :
+               `diag = f64Get(A.get, d.get × n + d.get);
+               `damp = lam.get × ({ : diag > 0.0001; diag } ~ { : 1.0 })(unit);
+               A := f64Set(A.get, d.get × n + d.get, diag + damp);
+               d +:= 1; dL()
+             })(unit)
+          };
+          dL();
+          (`ok, `delta) = f64LuSolve((A.get, f64Scale(g, 0.0 - 1.0), n, 1));
+          ({ : ok = Bool.true;
+             `xTry = f64Add(x.get, delta);
+             `rTry = listToF64Arr(resFn(f64ToList(xTry)));
+             `cTry = 0.5 × f64Dot(rTry, rTry);
+             ({ : cTry < cost.get;
+                x := xTry; r := rTry; cost := cTry;
+                lam := lam.get × 0.3;
+                ({ : f64Norm(delta) <= tol; converged := Bool.true; it := maxIter } ~ { : it +:= 1 })(unit)
+              } ~
+              { : lam := lam.get × 5.0; it +:= 1 })(unit)
+           } ~
+           { : lam := lam.get × 10.0; it +:= 1 })(unit)
+        })(unit);
+       loop()
+     })(unit)
+  };
+  loop();
+  @< :
+    `x = @<TensorVal : shape = [n]; variance = ["up"]; data = x.get;>;
+    `cost = cost.get;
+    `residualNorm = f64Norm(r.get);
+    `converged = converged.get;
+    `iters = it.get;
+  >
+};
+
+%^export all

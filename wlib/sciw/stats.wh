@@ -1,0 +1,310 @@
+# wlib/sciw/stats.wh -- Reproducible Pure PRNG, Statistical Distributions, Summary Stats,
+#                       OLS Linear Regression, Metropolis-Hastings & Exact-AD Hamiltonian Monte Carlo (HMC)!
+#
+# All PRNG, distribution, and MCMC/HMC routines are purely functional / deterministic
+# (auto-promoted pure by Wombat4!), with HMC computing exact log-posterior gradients via
+# Phase 2 forward-mode AD (`gradFwd`) and symplectic Stormer-Verlet leapfrog integration!
+
+%^package wombat.sciw.stats
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+%^import wombat.sciw.ad
+
+# =========================================================================
+# 1. Pure Deterministic PRNG (64-bit LCG / SplitMix-style state-passing!)
+# =========================================================================
+
+# Overflow-free Park-Miller / Lehmer MINSTD PRNG (max product 2^31 * 48271 ~ 1.04e14 << 2^63!)
+`RNG_MOD = 2147483647;       # 2^31 - 1 (Mersenne prime)
+`RNG_MUL = 48271;
+
+`rngSeedInit = { Int`seed =>> Int :
+  `s0 = ({ : seed < 0; 0 - seed } ~ { : seed })(unit);
+  `s1 = intMod(s0, RNG_MOD - 1);
+  s1 + 1
+};
+
+`rngNext = { Int`state =>> (Int * Float64) :
+  `sSafe = ({ : state <= 0; 1 } ~ { : state })(unit);
+  `ns = intMod(sSafe × RNG_MUL, RNG_MOD);
+  `u = floatDiv(intToFloat(ns), intToFloat(RNG_MOD));
+  (ns, u)
+};
+
+# Box-Muller standard normal N(0, 1) draw
+`rngNormal = { Int`state ~>> (Int * Float64) :
+  (`s1, `u1) = rngNext(state);
+  (`s2, `u2) = rngNext(s1);
+  `r = mathSqrt(0.0 - 2.0 × mathLog(u1));
+  `th = 2.0 × 3.14159265358979323846 × u2;
+  (s2, r × mathCos(th))
+};
+
+`rngUniformVec = { Int`seed * Nat`n ~>> TensorVal :
+  `st = local(Int, rngSeedInit(seed));
+  `out = local(Any, f64New(n, 0.0));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { : (`ns, `u) = rngNext(st.get); st := ns; out := f64Set(out.get, i.get, u); i +:= 1; loop() })(unit)
+  };
+  loop();
+  @<TensorVal : shape = [n]; variance = ["up"]; data = out.get;>
+};
+
+`rngNormalVec = { Int`seed * Nat`n ~>> TensorVal :
+  `st = local(Int, rngSeedInit(seed));
+  `out = local(Any, f64New(n, 0.0));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { : (`ns, `z) = rngNormal(st.get); st := ns; out := f64Set(out.get, i.get, z); i +:= 1; loop() })(unit)
+  };
+  loop();
+  @<TensorVal : shape = [n]; variance = ["up"]; data = out.get;>
+};
+
+# =========================================================================
+# 2. Summary Statistics (Shewchuk-Exact Summation!)
+# =========================================================================
+
+`asStatArr = { Any`x ~>> Any :
+  ({ : isTensorVal(x) = Bool.true; asF64Arr(x.data) } ~ { : asF64Arr(x) })(unit)
+};
+
+`statMean = { Any`xIn ~>> Float64 :
+  `a = asStatArr(xIn);
+  floatDiv(f64Sum(f64ToList(a)), intToFloat(a.length))
+};
+
+`statVar = { Any`xIn ~>> Float64 :
+  `a = asStatArr(xIn);
+  `n = a.length;
+  `mu = statMean(a);
+  `sq = local List(Float64) [];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { : `d = f64Get(a, i.get) - mu; sq := listAppend(sq.get, d × d); i +:= 1; loop() })(unit)
+  };
+  loop();
+  floatDiv(f64Sum(sq.get), intToFloat(n - 1))
+};
+
+`statStd = { Any`xIn ~>> Float64 : mathSqrt(statVar(xIn)) };
+
+`statCov = { Any`xIn * Any`yIn ~>> Float64 :
+  `ax = asStatArr(xIn); `ay = asStatArr(yIn);
+  `n = ax.length;
+  (ay.length == n) = Bool.true;
+  `mx = statMean(ax); `my = statMean(ay);
+  `pr = local List(Float64) [];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { : pr := listAppend(pr.get, (f64Get(ax, i.get) - mx) × (f64Get(ay, i.get) - my)); i +:= 1; loop() })(unit)
+  };
+  loop();
+  floatDiv(f64Sum(pr.get), intToFloat(n - 1))
+};
+
+`statCorr = { Any`xIn * Any`yIn ~>> Float64 :
+  floatDiv(statCov(xIn, yIn), statStd(xIn) × statStd(yIn))
+};
+
+# =========================================================================
+# 3. Special Functions & Probability Distributions
+# =========================================================================
+
+# Error function erf(x) (Abramowitz & Stegun 7.1.26, |err| < 1.5e-7)
+`statErf = { Any`xVal ~>> Float64 :
+  `x0 = cfToFloat(xVal);
+  `sgn = ({ : x0 < 0.0; 0.0 - 1.0 } ~ { : 1.0 })(unit);
+  `x = mathAbs(x0);
+  `t = floatDiv(1.0, 1.0 + 0.3275911 × x);
+  `y = 1.0 - (((((1.061405429 × t - 1.453152027) × t) + 1.421413741) × t - 0.284496736) × t + 0.254829592) × t × mathExp(0.0 - x × x);
+  sgn × y
+};
+
+# Lanczos log-Gamma function ln(Gamma(z)) for z > 0 (accurate to ~1e-12!)
+`logGamma = { Any`zVal ~>> Float64 :
+  `z = cfToFloat(zVal);
+  `coefs = [
+    0.99999999999980993, 676.5203681218851, 0.0 - 1259.1392167224028,
+    771.32342877765313, 0.0 - 176.61502916214059, 12.507343278686905,
+    0.0 - 0.13857109526572012, 0.0000099843695780195716, 0.00000015056327351493116
+  ];
+  `zm1 = z - 1.0;
+  `acc = local(Float64, coefs.at(0));
+  `i = local Nat 1;
+  `loop = { :
+    ({ : i.get >= 9; unit } ~
+     { : acc := acc.get + floatDiv(coefs.at(i.get), zm1 + intToFloat(i.get)); i +:= 1; loop() })(unit)
+  };
+  loop();
+  `t = zm1 + 7.5;
+  0.5 × mathLog(2.0 × 3.14159265358979323846) + (zm1 + 0.5) × mathLog(t) - t + mathLog(acc.get)
+};
+
+`normalPdf = { Any`xV * Any`muV * Any`sigV ~>> Float64 :
+  `x = cfToFloat(xV); `mu = cfToFloat(muV); `s = cfToFloat(sigV);
+  `z = floatDiv(x - mu, s);
+  floatDiv(mathExp(0.0 - 0.5 × z × z), s × mathSqrt(2.0 × 3.14159265358979323846))
+};
+
+`normalCdf = { Any`xV * Any`muV * Any`sigV ~>> Float64 :
+  `x = cfToFloat(xV); `mu = cfToFloat(muV); `s = cfToFloat(sigV);
+  0.5 × (1.0 + statErf(floatDiv(x - mu, s × mathSqrt(2.0))))
+};
+
+`gammaLogPdf = { Any`xV * Any`alphaV * Any`betaV ~>> Float64 :
+  `x = cfToFloat(xV); `a = cfToFloat(alphaV); `b = cfToFloat(betaV);
+  a × mathLog(b) - logGamma(a) + (a - 1.0) × mathLog(x) - b × x
+};
+
+# =========================================================================
+# 4. Ordinary Least Squares (OLS) Linear Regression via QR / Normal Equations
+# =========================================================================
+
+`olsFit = { TensorVal`X * TensorVal`y ~>> Any :
+  `n = X.shape.at(0); `p = X.shape.at(1);
+  `Xd = asF64Arr(X.data); `yd = asF64Arr(y.data);
+  `Xt = f64Transpose(Xd, n, p);
+  `XtX = f64Gemm((Xt, Xd, p, n, p));
+  `Xty = f64Gemv((Xt, yd, p, n));
+  (`ok, `beta) = f64LuSolve((XtX, Xty, p, 1));
+  ok = Bool.true;
+  `yHat = f64Gemv((Xd, beta, n, p));
+  `resid = f64Sub(yd, yHat);
+  `sse = f64Dot(resid, resid);
+  `yMean = statMean(yd);
+  `sst = local(Float64, 0.0);
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { : `d = f64Get(yd, i.get) - yMean; sst := sst.get + d × d; i +:= 1; loop() })(unit)
+  };
+  loop();
+  `r2 = 1.0 - floatDiv(sse, sst.get);
+  @< :
+    `beta = @<TensorVal : shape = [p]; variance = ["up"]; data = beta;>;
+    `fitted = @<TensorVal : shape = [n]; variance = ["up"]; data = yHat;>;
+    `residuals = @<TensorVal : shape = [n]; variance = ["up"]; data = resid;>;
+    `rSquared = r2;
+    `rmse = mathSqrt(floatDiv(sse, intToFloat(n)));
+  >
+};
+
+# =========================================================================
+# 5. Bayesian MCMC: Random-Walk Metropolis-Hastings & Exact-AD Hamiltonian Monte Carlo (HMC)!
+# =========================================================================
+
+`mhSample = { Any`logPostFn * List(Any)`x0 * Any`propStdVal * Nat`nSamples * Nat`burnIn * Int`seed ~>> Any :
+  `d = x0.length;
+  `propStd = cfToFloat(propStdVal);
+  `st = local(Int, rngSeedInit(seed));
+  `q = local(Any, listToF64Arr(x0));
+  `lp = local(Float64, cfToFloat(logPostFn(f64ToList(q.get))));
+  `samples = local List(Any) [];
+  `accepted = local Nat 0;
+  `totSteps = nSamples + burnIn;
+  `step = local Nat 0;
+  `loop = { :
+    ({ : step.get >= totSteps; unit } ~
+     { :
+       `qProp = local(Any, f64New(d, 0.0));
+       `k = local Nat 0;
+       `kL = { :
+         ({ : k.get >= d; unit } ~
+          { :
+            (`ns, `z) = rngNormal(st.get); st := ns;
+            qProp := f64Set(qProp.get, k.get, f64Get(q.get, k.get) + propStd × z);
+            k +:= 1; kL()
+          })(unit)
+       };
+       kL();
+       `lpProp = cfToFloat(logPostFn(f64ToList(qProp.get)));
+       (`ns2, `u) = rngNext(st.get); st := ns2;
+       ({ : mathLog(u) < lpProp - lp.get;
+          q := qProp.get; lp := lpProp;
+          ({ : step.get >= burnIn; accepted +:= 1 } ~ { : unit })(unit)
+        } ~ { : unit })(unit);
+       ({ : step.get >= burnIn; samples := listAppend(samples.get, f64ToList(q.get)) } ~ { : unit })(unit);
+       step +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  @< :
+    `samples = samples.get;
+    `acceptRate = floatDiv(intToFloat(accepted.get), intToFloat(nSamples));
+  >
+};
+
+# Exact-AD Hamiltonian Monte Carlo (HMC):
+#   Uses Phase 2 exact `gradFwd(logPostFn, q)` + symplectic Stormer-Verlet leapfrog!
+`hmcSample = { Any`logPostFn * List(Any)`x0 * Any`epsVal * Nat`nLeapfrog * Nat`nSamples * Nat`burnIn * Int`seed ~>> Any :
+  `d = x0.length;
+  `eps = cfToFloat(epsVal);
+  `st = local(Int, rngSeedInit(seed));
+  `q = local(Any, listToF64Arr(x0));
+  `lp = local(Float64, cfToFloat(logPostFn(f64ToList(q.get))));
+  `gCur = local(Any, asF64Arr(gradFwd(logPostFn, f64ToList(q.get)).data));
+  `samples = local List(Any) [];
+  `accepted = local Nat 0;
+  `totSteps = nSamples + burnIn;
+
+  `step = local Nat 0;
+  `loop = { :
+    ({ : step.get >= totSteps; unit } ~
+     { :
+       # Sample fresh Gaussian momentum p ~ N(0, I_d)
+       `p0 = local(Any, f64New(d, 0.0));
+       `k = local Nat 0;
+       `kL = { :
+         ({ : k.get >= d; unit } ~
+          { : (`ns, `z) = rngNormal(st.get); st := ns; p0 := f64Set(p0.get, k.get, z); k +:= 1; kL() })(unit)
+       };
+       kL();
+       `H0 = (0.0 - lp.get) + 0.5 × f64Dot(p0.get, p0.get);
+
+       # Symplectic Stormer-Verlet leapfrog integration of H(q, p) = -logPost(q) + (1/2) ||p||^2
+       #   dp/dt = + grad logPost(q),  dq/dt = p
+       `qP = local(Any, q.get);
+       `pP = local(Any, f64Axpy(0.5 × eps, gCur.get, p0.get));
+       `gP = local(Any, gCur.get);
+       `lf = local Nat 0;
+       `lfL = { :
+         ({ : lf.get >= nLeapfrog; unit } ~
+          { :
+            qP := f64Axpy(eps, pP.get, qP.get);
+            gP := asF64Arr(gradFwd(logPostFn, f64ToList(qP.get)).data);
+            `pStep = ({ : lf.get + 1 = nLeapfrog; 0.5 × eps } ~ { : eps })(unit);
+            pP := f64Axpy(pStep, gP.get, pP.get);
+            lf +:= 1; lfL()
+          })(unit)
+       };
+       lfL();
+
+       `lpProp = cfToFloat(logPostFn(f64ToList(qP.get)));
+       `HProp = (0.0 - lpProp) + 0.5 × f64Dot(pP.get, pP.get);
+       (`ns2, `u) = rngNext(st.get); st := ns2;
+       ({ : mathLog(u) < H0 - HProp;
+          q := qP.get; lp := lpProp; gCur := gP.get;
+          ({ : step.get >= burnIn; accepted +:= 1 } ~ { : unit })(unit)
+        } ~ { : unit })(unit);
+       ({ : step.get >= burnIn; samples := listAppend(samples.get, f64ToList(q.get)) } ~ { : unit })(unit);
+       step +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  @< :
+    `samples = samples.get;
+    `acceptRate = floatDiv(intToFloat(accepted.get), intToFloat(nSamples));
+  >
+};
+
+%^export all
