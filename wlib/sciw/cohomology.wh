@@ -1,0 +1,238 @@
+# wlib/sciw/cohomology.wh -- Cyclic & Hochschild Cohomology, Quantized Calculus,
+#                            Fredholm Modules & Numerical Dixmier Trace
+#
+# Implements Connes & Khalkhali, "Spectral Frontiers" (Ch. 14.5.5 & Ch. 15.3-15.4):
+#   - Hochschild coboundary b on multilinear cochains (degrees 0, 1, 2)
+#   - Cyclic symmetry & cyclic cocycle verification (b phi = 0, T phi = phi)
+#   - Exact Q[i] Chern-Connes pairing of traces / cyclic cocycles with idempotents
+#   - Finite Fredholm modules (A, H, F) with quantized differential df = [F, f],
+#     d^2 = 0, graded Leibniz rule, and quantized cyclic cocycle
+#       phi_n(a0, ..., an) = Tr(F [F, a0] ... [F, an])  (odd)
+#       phi_n(a0, ..., an) = Tr(gamma F [F, a0] ... [F, an])  (even)
+#   - Numerical Dixmier trace estimator Tr_omega(T) = lim (1 / log N) sum_{k=1}^N mu_k
+
+%^package wombat.sciw.cohomology
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+%^import wombat.sciw.complex_la
+
+# --- Complex Scalar Helpers (re, im) ---
+
+`cAdd = { Any`a * Any`b =>> (Float64 * Float64) :
+  (`ar, `ai) = a; (`br, `bi) = b;
+  (ar + br, ai + bi)
+};
+
+`cSub = { Any`a * Any`b =>> (Float64 * Float64) :
+  (`ar, `ai) = a; (`br, `bi) = b;
+  (ar - br, ai - bi)
+};
+
+`cAbs = { Any`a ~>> Float64 :
+  (`ar, `ai) = a;
+  mathSqrt(ar × ar + ai × ai)
+};
+
+# --- Hochschild Coboundary b & Cyclic Symmetry on ComplexMat Algebras ---
+
+# Hochschild coboundary of a 1-cochain phi(a0, a1) -> (re, im):
+#   (b phi)(a0, a1, a2) = phi(a0*a1, a2) - phi(a0, a1*a2) + phi(a2*a0, a1)
+`hochschildB1 = { Any`phi * ComplexMat`a0 * ComplexMat`a1 * ComplexMat`a2 ~>> (Float64 * Float64) :
+  `t1 = phi((cmatMul(a0, a1), a2));
+  `t2 = phi((a0, cmatMul(a1, a2)));
+  `t3 = phi((cmatMul(a2, a0), a1));
+  cAdd(cSub(t1, t2), t3)
+};
+
+# Hochschild coboundary of a 2-cochain phi(a0, a1, a2) -> (re, im):
+#   (b phi)(a0, a1, a2, a3) = phi(a0*a1, a2, a3) - phi(a0, a1*a2, a3)
+#                           + phi(a0, a1, a2*a3) - phi(a3*a0, a1, a2)
+`hochschildB2 = { Any`phi * ComplexMat`a0 * ComplexMat`a1 * ComplexMat`a2 * ComplexMat`a3 ~>> (Float64 * Float64) :
+  `t1 = phi((cmatMul(a0, a1), a2, a3));
+  `t2 = phi((a0, cmatMul(a1, a2), a3));
+  `t3 = phi((a0, a1, cmatMul(a2, a3)));
+  `t4 = phi((cmatMul(a3, a0), a1, a2));
+  cSub(cAdd(cSub(t1, t2), t3), t4)
+};
+
+# Cyclic symmetry error of a 1-cochain: |phi(a1, a0) + phi(a0, a1)|
+`cyclicSymErr1 = { Any`phi * ComplexMat`a0 * ComplexMat`a1 ~>> Float64 :
+  cAbs(cAdd(phi((a0, a1)), phi((a1, a0))))
+};
+
+# Cyclic symmetry error of a 2-cochain: |phi(a2, a0, a1) - phi(a0, a1, a2)|
+`cyclicSymErr2 = { Any`phi * ComplexMat`a0 * ComplexMat`a1 * ComplexMat`a2 ~>> Float64 :
+  cAbs(cSub(phi((a2, a0, a1)), phi((a0, a1, a2))))
+};
+
+# --- Exact Q[i] Matrix Trace & Chern-Connes Pairing with Idempotents ---
+
+# Exact Q[i] matrix multiplication (List of Lists of Int/CFrac)
+`exactMatMul = { List(List(Any))`a * List(List(Any))`b ~>> List(List(Any)) :
+  `m = a.length; `k = a.at(0).length; `n = b.at(0).length;
+  b.length = k;
+  `out = local List(List(Any)) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= m; unit } ~
+     { :
+       `row = local List(Any) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            `acc = local(Any, 0);
+            `p = local Nat 0;
+            `pL = { :
+              ({ : p.get >= k; unit } ~
+               { :
+                 acc := cfAdd(acc.get, cfMul(a.at(i.get).at(p.get), b.at(p.get).at(j.get)));
+                 p +:= 1; pL()
+               })(unit)
+            };
+            pL();
+            row := listAppend(row.get, acc.get);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       out := listAppend(out.get, row.get);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  out.get
+};
+
+`exactMatTrace = { List(List(Any))`a ~>> Any :
+  `n = a.length;
+  `acc = local(Any, 0);
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { : acc := cfAdd(acc.get, a.at(i.get).at(i.get)); i +:= 1; loop() })(unit)
+  };
+  loop();
+  acc.get
+};
+
+`exactMatEq = { List(List(Any))`a * List(List(Any))`b ~>> Bool :
+  `nr = a.length; `nc = a.at(0).length;
+  `ok = local(Bool, Bool.true);
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= nr; unit } ~
+     { :
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= nc; unit } ~
+          { :
+            ({ : cfIsZero(cfSub(a.at(i.get).at(j.get), b.at(i.get).at(j.get))) = Bool.false; ok := Bool.false } ~
+             { : unit })(unit);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  ok.get
+};
+
+# Verify idempotent e^2 = e in exact Q[i] arithmetic and return its K0-rank pairing <Tr, [e]> = Tr(e)
+`chernConnesPair0Exact = { List(List(Any))`eMat ~>> (Bool * Any) :
+  `e2 = exactMatMul(eMat, eMat);
+  `isIdem = exactMatEq(e2, eMat);
+  (isIdem, exactMatTrace(eMat))
+};
+
+# --- Quantized Calculus & Finite Fredholm Modules (Ch. 15.4) ---
+
+`FredholmModuleVal = < :
+  `name : String;
+  `fOp : ComplexMat;       # F = F^*, F^2 = I
+  `hasGamma : Bool;
+  `gamma : ComplexMat;     # Z/2 grading (for even Fredholm modules)
+>;
+
+`makeOddFredholmModule = { String`name * ComplexMat`fOp ~>> FredholmModuleVal :
+  @<FredholmModuleVal : name = name; fOp = fOp; hasGamma = Bool.false; gamma = ceye(fOp.rows);>
+};
+
+`makeEvenFredholmModule = { String`name * ComplexMat`fOp * ComplexMat`gamma ~>> FredholmModuleVal :
+  @<FredholmModuleVal : name = name; fOp = fOp; hasGamma = Bool.true; gamma = gamma;>
+};
+
+# Quantized differential of a k-form omega: d(omega) = F * omega - (-1)^k * omega * F
+# Satisfies d^2 = 0 and graded Leibniz rule!
+`quantizedDiff = { FredholmModuleVal`fm * ComplexMat`omega * Nat`deg ~>> ComplexMat :
+  ({ : intMod(deg, 2) = 0; cmatComm(fm.fOp, omega) } ~
+   { : cmatAntiComm(fm.fOp, omega) })(unit)
+};
+
+# Odd quantized cyclic 1-cocycle (Ch. 15.4 eq. 15.2):
+#   phi_1(a0, a1) = Tr(F * [F, a0] * [F, a1])
+`fredholmCocycle1 = { FredholmModuleVal`fm * ComplexMat`a0 * ComplexMat`a1 ~>> (Float64 * Float64) :
+  `d0 = cmatComm(fm.fOp, a0);
+  `d1 = cmatComm(fm.fOp, a1);
+  cmatTrace(cmatMul(fm.fOp, cmatMul(d0, d1)))
+};
+
+# Even quantized cyclic 2-cocycle (Ch. 15.4):
+#   phi_2(a0, a1, a2) = Tr(gamma * F * [F, a0] * [F, a1] * [F, a2])
+`fredholmCocycle2 = { FredholmModuleVal`fm * ComplexMat`a0 * ComplexMat`a1 * ComplexMat`a2 ~>> (Float64 * Float64) :
+  `d0 = cmatComm(fm.fOp, a0);
+  `d1 = cmatComm(fm.fOp, a1);
+  `d2 = cmatComm(fm.fOp, a2);
+  cmatTrace(cmatMul(cmatMul(fm.gamma, fm.fOp), cmatMul(d0, cmatMul(d1, d2))))
+};
+
+# Verify Fredholm module axioms (F = F^*, F^2 = I; if even: gamma = gamma^*, gamma^2 = I, {gamma, F} = 0)
+`verifyFredholmModule = { FredholmModuleVal`fm * Float64`tol ~>> Bool :
+  `n = fm.fOp.rows;
+  `e1 = cmatFrobNorm(cmatSub(fm.fOp, cmatDag(fm.fOp)));
+  `e2 = cmatFrobNorm(cmatSub(cmatMul(fm.fOp, fm.fOp), ceye(n)));
+  `eG = ({ : fm.hasGamma = Bool.true;
+     `g1 = cmatFrobNorm(cmatSub(fm.gamma, cmatDag(fm.gamma)));
+     `g2 = cmatFrobNorm(cmatSub(cmatMul(fm.gamma, fm.gamma), ceye(n)));
+     `g3 = cmatFrobNorm(cmatAntiComm(fm.gamma, fm.fOp));
+     g1 + g2 + g3
+   } ~ { : 0.0 })(unit);
+  listAllTrue([e1 <=? tol, e2 <=? tol, eG <=? tol])
+};
+
+# --- Numerical Dixmier Trace Estimator (Ch. 15.3) ---
+# For a positive compact operator T with decreasing singular values mu_1 >= mu_2 >= ...:
+#   Tr_omega(T) = lim_{N -> infty} (1 / log N) * sum_{k=1}^N mu_k
+# Also computes the Richardson-extrapolated estimate using two cutoffs N/2 and N:
+#   (S_N - S_{N/2}) / log(2)  (cancels the O(1/log N) Euler-gamma offset!)
+`dixmierTracePartial = { List(Any)`svals ~>> (Float64 * Float64) :
+  `n = svals.length;
+  n >= 4;
+  `sAll = local List(Float64) [];
+  `half = bitShr(n, 1);
+  `sHalf = local List(Float64) [];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `v = mathAbs(asFloatVal(svals.at(i.get)));
+       sAll := listAppend(sAll.get, v);
+       ({ : i.get < half; sHalf := listAppend(sHalf.get, v) } ~ { : unit })(unit);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  `totN = f64Sum(sAll.get);
+  `totH = f64Sum(sHalf.get);
+  `direct = floatDiv(totN, mathLog(intToFloat(n)));
+  `rich = floatDiv(totN - totH, mathLog(floatDiv(intToFloat(n), intToFloat(half))));
+  (direct, rich)
+};
+
+%^export all

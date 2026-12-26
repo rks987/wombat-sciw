@@ -25,6 +25,14 @@
 %/include fft.wh
 %/include optim.wh
 %/include stats.wh
+%/include complex_la.wh
+%/include bigfloat.wh
+%/include tropical.wh
+%/include quantum.wh
+%/include spectral.wh
+%/include cohomology.wh
+%/include zeta.wh
+%/include sm_spectral.wh
 %/include torsor.wh
 %/include sym.wh
 %/include oct_e7.wh

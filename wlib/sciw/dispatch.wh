@@ -20,6 +20,13 @@
 %^import wombat.sciw.extcalc
 %^import wombat.sciw.ode
 %^import wombat.sciw.usq
+%^import wombat.sciw.complex_la
+%^import wombat.sciw.bigfloat
+%^import wombat.sciw.tropical
+%^import wombat.sciw.quantum
+%^import wombat.sciw.spectral
+%^import wombat.sciw.cohomology
+%^import wombat.sciw.zeta
 %^import wombat.sciw.torsor
 %^import wombat.sciw.sym
 %^import wombat.sciw.oct_e7
@@ -44,8 +51,24 @@
   `selfFn = sciwAddSub2Ref.get;
   `ta = valTag(a); `tb = valTag(b);
 
-  # 1. Closures (`f + g` combine!)
-  ({ : isSub = Bool.false; ta = "closure"; tb = "closure"; combineClosures(a, b) } ~
+  # 0. Scalar Float64 / Int fast path (99% of scientific calls)
+  ({ : ta = "float"; tb = "float";
+     ({ : isSub = Bool.true; a - b } ~ { : a + b })(unit)
+   } ~
+   { : ta = "int"; tb = "int";
+     ({ : isSub = Bool.true; a - b } ~ { : a + b })(unit)
+   } ~
+   { : ta = "float"; tb = "int";
+     `fb = intToFloat(b);
+     ({ : isSub = Bool.true; a - fb } ~ { : a + fb })(unit)
+   } ~
+   { : ta = "int"; tb = "float";
+     `fa = intToFloat(a);
+     ({ : isSub = Bool.true; fa - b } ~ { : fa + b })(unit)
+   } ~
+
+   # 1. Closures (`f + g` combine!)
+   { : isSub = Bool.false; ta = "closure"; tb = "closure"; combineClosures(a, b) } ~
 
    # 2. Strings & Lists (`+` concatenation)
    { : isSub = Bool.false; ta = "str"; tb = "str"; a + b } ~
@@ -123,7 +146,22 @@
    { : ta = "struct:FloatMV"; isAnyRealOrInt(b) = Bool.true; gaAddSub2(a, gaScalarMV(a.sig, asFloatVal(b)), isSub) } ~
    { : tb = "struct:FloatMV"; isAnyRealOrInt(a) = Bool.true; gaAddSub2(gaScalarMV(b.sig, asFloatVal(a)), b, isSub) } ~
 
-   # 12. Tensors (`TensorVal`)
+   # 12. Tensors (`TensorVal`), ComplexMat, BigFloat & TropicalVal
+   { : ta = "struct:ComplexMat"; tb = "struct:ComplexMat";
+     ({ : isSub = Bool.true; cmatSub(a, b) } ~ { : cmatAdd(a, b) })(unit)
+   } ~
+   { : ta = "struct:TropicalVal"; tb = "struct:TropicalVal";
+     isSub = Bool.false;
+     tropAdd(a, b)
+   } ~
+   { : ta = "bigfloat";
+     `bp = bfPrec(a);
+     ({ : isSub = Bool.true; bfSub(a, bf(b, bp)) } ~ { : bfAdd(a, bf(b, bp)) })(unit)
+   } ~
+   { : tb = "bigfloat";
+     `bp = bfPrec(b);
+     ({ : isSub = Bool.true; bfSub(bf(a, bp), b) } ~ { : bfAdd(bf(a, bp), b) })(unit)
+   } ~
    { : ta = "struct:TensorVal"; tb = "struct:TensorVal"; tensorAddSub(a, b, isSub) } ~
 
    # 13. Outward-Rounded Intervals, Duals, Levi-Civita Field, RevVar & Symbolic CAS
@@ -181,44 +219,58 @@ sciwAddSub2Ref := sciwAddSub2;
   `ops = tupleToList(opsTup);
   `vals = tupleToList(valsTup);
   vals.length >= 1;
-  # Fast check: if all operands are real numbers with at least one Float64, use exact Shewchuk f64Sum!
-  `allNum = local(Bool, Bool.true);
-  `hasFloat = local(Bool, Bool.false);
-  for `v in vals do
-    `tv = valTag(v);
-    ({ : tv = "float"; hasFloat := Bool.true } ~
-     { : tv = "int"; unit } ~
-     { : tv = "struct:CFrac"; ({ : v.inm = 0; unit } ~ { : allNum := Bool.false })(unit) } ~
-     { : allNum := Bool.false })(unit)
-  od;
-  ({ : allNum.get = Bool.true; hasFloat.get = Bool.true;
-     `signed = local List(Float64) [asFloatVal(vals.at(0))];
-     `k = local Nat 0;
-     `kL = { :
-       ({ : k.get >= ops.length; unit } ~
-        { :
-          `fv = asFloatVal(vals.at(k.get + 1));
-          `sv = ({ : ops.at(k.get) = "-"; 0.0 - fv } ~ { : fv })(unit);
-          signed := listAppend(signed.get, sv);
-          k +:= 1; kL()
-        })(unit)
-     };
-     kL();
-     f64Sum(signed.get)
+  # Ultra-fast 2-operand scalar Float64 / Int path (avoids Shewchuk list allocation for 2 floats)
+  ({ : vals.length = 2;
+     `v0 = vals.at(0); `v1 = vals.at(1);
+     `t0 = valTag(v0); `t1 = valTag(v1);
+     ({ : t0 = "float"; t1 = "float";
+        ({ : ops.at(0) = "-"; v0 - v1 } ~ { : v0 + v1 })(unit)
+      } ~
+      { : t0 = "int"; t1 = "int";
+        ({ : ops.at(0) = "-"; v0 - v1 } ~ { : v0 + v1 })(unit)
+      } ~
+      { : @⊥ })(unit)
    } ~
    { :
-     `acc = local(Any, vals.at(0));
-     `i = local Nat 0;
-     `loop = { :
-       ({ : i.get >= ops.length; unit } ~
-        { :
-          `isSub = ops.at(i.get) == "-";
-          acc := sciwAddSub2(acc.get, vals.at(i.get + 1), isSub);
-          i +:= 1; loop()
-        })(unit)
-     };
-     loop();
-     acc.get
+     # Fast check: if all operands are real numbers with at least one Float64, use exact Shewchuk f64Sum!
+     `allNum = local(Bool, Bool.true);
+     `hasFloat = local(Bool, Bool.false);
+     for `v in vals do
+       `tv = valTag(v);
+       ({ : tv = "float"; hasFloat := Bool.true } ~
+        { : tv = "int"; unit } ~
+        { : tv = "struct:CFrac"; ({ : v.inm = 0; unit } ~ { : allNum := Bool.false })(unit) } ~
+        { : allNum := Bool.false })(unit)
+     od;
+     ({ : allNum.get = Bool.true; hasFloat.get = Bool.true;
+        `signed = local List(Float64) [asFloatVal(vals.at(0))];
+        `k = local Nat 0;
+        `kL = { :
+          ({ : k.get >= ops.length; unit } ~
+           { :
+             `fv = asFloatVal(vals.at(k.get + 1));
+             `sv = ({ : ops.at(k.get) = "-"; 0.0 - fv } ~ { : fv })(unit);
+             signed := listAppend(signed.get, sv);
+             k +:= 1; kL()
+           })(unit)
+        };
+        kL();
+        f64Sum(signed.get)
+      } ~
+      { :
+        `acc = local(Any, vals.at(0));
+        `i = local Nat 0;
+        `loop = { :
+          ({ : i.get >= ops.length; unit } ~
+           { :
+             `isSub = ops.at(i.get) == "-";
+             acc := sciwAddSub2(acc.get, vals.at(i.get + 1), isSub);
+             i +:= 1; loop()
+           })(unit)
+        };
+        loop();
+        acc.get
+      })(unit)
    })(unit)
 };
 
@@ -230,8 +282,24 @@ sciwAddSub2Ref := sciwAddSub2;
   `selfFn = sciwMulDiv2Ref.get;
   `ta = valTag(a); `tb = valTag(b);
 
-  # 1. Dimensional Quantities (`QuantityVal` & 11D `USQVal`)
-  ({ : ta = "struct:USQVal"; tb = "struct:USQVal";
+  # 0. Scalar Float64 / Int fast path (preserves exact Int / Int -> CFrac!)
+  ({ : ta = "float"; tb = "float";
+     ({ : isDiv = Bool.true; floatDiv(a, b) } ~ { : a × b })(unit)
+   } ~
+   { : ta = "float"; tb = "int";
+     `fb = intToFloat(b);
+     ({ : isDiv = Bool.true; floatDiv(a, fb) } ~ { : a × fb })(unit)
+   } ~
+   { : ta = "int"; tb = "float";
+     `fa = intToFloat(a);
+     ({ : isDiv = Bool.true; floatDiv(fa, b) } ~ { : fa × b })(unit)
+   } ~
+   { : isDiv = Bool.false; ta = "int"; tb = "int";
+     a × b
+   } ~
+
+   # 1. Dimensional Quantities (`QuantityVal` & 11D `USQVal`)
+   { : ta = "struct:USQVal"; tb = "struct:USQVal";
      usqMulDiv(a, b, isDiv)
    } ~
    { : ta = "struct:USQVal"; isAnyRealOrInt(b) = Bool.true;
@@ -355,7 +423,28 @@ sciwAddSub2Ref := sciwAddSub2;
      ({ : isDiv = Bool.true; gaScale(gaInv1(b), fa) } ~ { : gaScale(b, fa) })(unit)
    } ~
 
-   # 9. Tensors (`TensorVal`)
+   # 9. Tensors (`TensorVal`), ComplexMat, BigFloat & TropicalVal
+   { : isDiv = Bool.false; ta = "struct:ComplexMat"; tb = "struct:ComplexMat";
+     cmatMul(a, b)
+   } ~
+   { : ta = "struct:ComplexMat"; isAnyRealOrInt(b) = Bool.true;
+     `fb = asFloatVal(b);
+     ({ : isDiv = Bool.true; cmatScaleReal(a, floatDiv(1.0, fb)) } ~ { : cmatScaleReal(a, fb) })(unit)
+   } ~
+   { : isDiv = Bool.false; tb = "struct:ComplexMat"; isAnyRealOrInt(a) = Bool.true;
+     cmatScaleReal(b, asFloatVal(a))
+   } ~
+   { : ta = "struct:TropicalVal"; tb = "struct:TropicalVal";
+     ({ : isDiv = Bool.true; tropDiv(a, b) } ~ { : tropMul(a, b) })(unit)
+   } ~
+   { : ta = "bigfloat";
+     `bp = bfPrec(a);
+     ({ : isDiv = Bool.true; bfDiv(a, bf(b, bp)) } ~ { : bfMul(a, bf(b, bp)) })(unit)
+   } ~
+   { : tb = "bigfloat";
+     `bp = bfPrec(b);
+     ({ : isDiv = Bool.true; bfDiv(bf(a, bp), b) } ~ { : bfMul(bf(a, bp), b) })(unit)
+   } ~
    { : isDiv = Bool.false; ta = "struct:TensorVal"; tb = "struct:TensorVal";
      tensorMatMul(a, b)
    } ~
@@ -420,18 +509,28 @@ sciwMulDiv2Ref := sciwMulDiv2;
   `ops = tupleToList(opsTup);
   `vals = tupleToList(valsTup);
   vals.length >= 1;
-  `acc = local(Any, vals.at(0));
-  `i = local Nat 0;
-  `loop = { :
-    ({ : i.get >= ops.length; unit } ~
-     { :
-       `isDiv = ops.at(i.get) == "/";
-       acc := sciwMulDiv2(acc.get, vals.at(i.get + 1), isDiv);
-       i +:= 1; loop()
-     })(unit)
-  };
-  loop();
-  acc.get
+  ({ : vals.length = 2;
+     `v0 = vals.at(0); `v1 = vals.at(1);
+     `t0 = valTag(v0); `t1 = valTag(v1);
+     ({ : t0 = "float"; t1 = "float";
+        ({ : ops.at(0) = "/"; floatDiv(v0, v1) } ~ { : v0 × v1 })(unit)
+      } ~
+      { : @⊥ })(unit)
+   } ~
+   { :
+     `acc = local(Any, vals.at(0));
+     `i = local Nat 0;
+     `loop = { :
+       ({ : i.get >= ops.length; unit } ~
+        { :
+          `isDiv = ops.at(i.get) == "/";
+          acc := sciwMulDiv2(acc.get, vals.at(i.get + 1), isDiv);
+          i +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     acc.get
+   })(unit)
 };
 
 # --- Unary Negation `-x` & Exponentiation `a ^ b` ---
@@ -451,6 +550,8 @@ sciwMulDiv2Ref := sciwMulDiv2;
    { : t = "struct:DualMV"; dmvNeg(x) } ~
    { : t = "struct:LCMV"; lcmvNeg(x) } ~
    { : t = "struct:IntervalVal"; ivNeg(x) } ~
+   { : t = "struct:ComplexMat"; cmatNeg(x) } ~
+   { : t = "bigfloat"; bfNeg(x) } ~
    { : t = "struct:TensorVal"; tensorNeg(x) } ~
    { : t = "struct:FloatMV"; gaNeg(x) } ~
    { : t = "struct:SpaceMV"; smvNeg(x) } ~
@@ -458,6 +559,7 @@ sciwMulDiv2Ref := sciwMulDiv2;
    { : t = "struct:ChainVal"; chainScale(x, 0.0 - 1.0) } ~
    { : t = "struct:OscExpr"; oscNeg(x) } ~
    { : t = "struct:VirExpr"; virNeg(x) } ~
+   { : t = "struct:USQVal"; @<USQVal : val = 0.0 - x.val; dim = x.dim; sys = x.sys;> } ~
    { : t = "struct:QuantityVal"; makeQuantity(selfFn(x.val), x.dim) } ~
    { : @⊥ })(unit)
 };
@@ -481,6 +583,10 @@ sciwNegRef := sciwNeg;
    { : ta = "struct:VirExpr"; tb = "int"; virPowInt(a, b) } ~
    { : ta = "struct:ExactMV"; tb = "int"; egaPowInt(a, b) } ~
    { : ta = "struct:FloatMV"; tb = "int"; gaPowInt(a, b) } ~
+   { : ta = "struct:ComplexMat"; tb = "int"; cmatPowInt(a, b) } ~
+   { : ta = "struct:TropicalVal"; tb = "int"; tropPow(a, b) } ~
+   { : ta = "bigfloat"; bfPow(a, b) } ~
+   { : tb = "bigfloat"; bfPow(bf(a, bfPrec(b)), b) } ~
    { : isExactNum(a) = Bool.true; tb = "int"; cfPow(a, b) } ~
    { : isAnyRealOrInt(a) = Bool.true; isAnyRealOrInt(b) = Bool.true;
      mathPow(asFloatVal(a), asFloatVal(b))
@@ -593,6 +699,8 @@ sciwPowRef := sciwPow;
 `sciwNorm = { Any`x ~>> Any :
   (`vx, `dx) = unwrapQty(x);
   `res = ({ : isTensorVal(vx) = Bool.true; tensorNorm(vx) } ~
+          { : isComplexMat(vx) = Bool.true; cmatFrobNorm(vx) } ~
+          { : isBigFloat(vx) = Bool.true; bfAbs(vx) } ~
           { : isFloatMV(vx) = Bool.true; gaNorm1(vx) } ~
           { : isSpaceMV(vx) = Bool.true; mathSqrt(mathAbs(smvScalarPart(smvGp(vx, smvReverse(vx))))) } ~
           { : isIntervalVal(vx) = Bool.true; ivAbs(vx) } ~
@@ -616,7 +724,10 @@ sciwPowRef := sciwPow;
 };
 
 `sciwExp = { Any`x ~>> Any :
-  ({ : isFloatMV(x) = Bool.true; gaExp1(x) } ~
+  ({ : valTag(x) = "float"; mathExp(x) } ~
+   { : isBigFloat(x) = Bool.true; bfExp(x) } ~
+   { : isComplexMat(x) = Bool.true; cmatExpHerm(x) } ~
+   { : isFloatMV(x) = Bool.true; gaExp1(x) } ~
    { : isSymVal(x) = Bool.true; symExp(x) } ~
    { : isLCVal(x) = Bool.true; lcExp(x) } ~
    { : isRevVar(x) = Bool.true; revExp(x) } ~
@@ -626,7 +737,10 @@ sciwPowRef := sciwPow;
 };
 
 `sciwLog = { Any`x ~>> Any :
-  ({ : isFloatMV(x) = Bool.true; gaLog1(x) } ~
+  ({ : valTag(x) = "float"; mathLog(x) } ~
+   { : isBigFloat(x) = Bool.true; bfLog(x) } ~
+   { : isComplexMat(x) = Bool.true; cmatLogHerm(x) } ~
+   { : isFloatMV(x) = Bool.true; gaLog1(x) } ~
    { : isSymVal(x) = Bool.true; symLog(x) } ~
    { : isLCVal(x) = Bool.true; lcLog(x) } ~
    { : isRevVar(x) = Bool.true; revLog(x) } ~
@@ -636,7 +750,10 @@ sciwPowRef := sciwPow;
 };
 
 `sciwSqrt = { Any`x ~>> Any :
-  ({ : isFloatMV(x) = Bool.true; gaSqrt1(x) } ~
+  ({ : valTag(x) = "float"; mathSqrt(x) } ~
+   { : isBigFloat(x) = Bool.true; bfSqrt(x) } ~
+   { : isComplexMat(x) = Bool.true; cmatSqrtHerm(x) } ~
+   { : isFloatMV(x) = Bool.true; gaSqrt1(x) } ~
    { : isSymVal(x) = Bool.true; symSqrt(x) } ~
    { : isLCVal(x) = Bool.true; lcSqrt(x) } ~
    { : isRevVar(x) = Bool.true; revSqrt(x) } ~
@@ -646,7 +763,9 @@ sciwPowRef := sciwPow;
 };
 
 `sciwSin = { Any`x ~>> Any :
-  ({ : isFloatMV(x) = Bool.true; gaSin1(x) } ~
+  ({ : valTag(x) = "float"; mathSin(x) } ~
+   { : isBigFloat(x) = Bool.true; bfSin(x) } ~
+   { : isFloatMV(x) = Bool.true; gaSin1(x) } ~
    { : isSymVal(x) = Bool.true; symSin(x) } ~
    { : isLCVal(x) = Bool.true; lcSin(x) } ~
    { : isRevVar(x) = Bool.true; revSin(x) } ~
@@ -656,7 +775,9 @@ sciwPowRef := sciwPow;
 };
 
 `sciwCos = { Any`x ~>> Any :
-  ({ : isFloatMV(x) = Bool.true; gaCos1(x) } ~
+  ({ : valTag(x) = "float"; mathCos(x) } ~
+   { : isBigFloat(x) = Bool.true; bfCos(x) } ~
+   { : isFloatMV(x) = Bool.true; gaCos1(x) } ~
    { : isSymVal(x) = Bool.true; symCos(x) } ~
    { : isLCVal(x) = Bool.true; lcCos(x) } ~
    { : isRevVar(x) = Bool.true; revCos(x) } ~
@@ -666,7 +787,9 @@ sciwPowRef := sciwPow;
 };
 
 `sciwAbs = { Any`x ~>> Any :
-  ({ : isIntervalVal(x) = Bool.true; ivAbs(x) } ~
+  ({ : valTag(x) = "float"; mathAbs(x) } ~
+   { : isBigFloat(x) = Bool.true; bfAbs(x) } ~
+   { : isIntervalVal(x) = Bool.true; ivAbs(x) } ~
    { : isLCVal(x) = Bool.true; lcAbs(x) } ~
    { : isRevVar(x) = Bool.true; revAbs(x) } ~
    { : isDualVal(x) = Bool.true; dualAbs(x) } ~
@@ -674,7 +797,8 @@ sciwPowRef := sciwPow;
 };
 
 `sciwReverse = { Any`x ~>> Any :
-  ({ : isExactMV(x) = Bool.true; egaReverse1(x) } ~
+  ({ : isComplexMat(x) = Bool.true; cmatDag(x) } ~
+   { : isExactMV(x) = Bool.true; egaReverse1(x) } ~
    { : isSpaceMV(x) = Bool.true; smvReverse(x) } ~
    { : isFloatMV(x) = Bool.true; gaReverse1(x) } ~
    { : @⊥ })(unit)
@@ -707,18 +831,22 @@ sciwPowRef := sciwPow;
 };
 
 `sciwComm = { Any`a * Any`b ~>> Any :
-  ({ : isExactMV(a) = Bool.true; isExactMV(b) = Bool.true; egaComm(a, b) } ~
+  ({ : isComplexMat(a) = Bool.true; isComplexMat(b) = Bool.true; cmatComm(a, b) } ~
+   { : isExactMV(a) = Bool.true; isExactMV(b) = Bool.true; egaComm(a, b) } ~
    { : isOscExpr(a) = Bool.true; isOscExpr(b) = Bool.true; oscComm(a, b) } ~
    { : isVirExpr(a) = Bool.true; isVirExpr(b) = Bool.true; virComm(a, b) } ~
    { : @⊥ })(unit)
 };
 
-`sciwAnticomm = { ExactMV`a * ExactMV`b ~>> ExactMV :
-  egaAnticomm(a, b)
+`sciwAnticomm = { Any`a * Any`b ~>> Any :
+  ({ : isComplexMat(a) = Bool.true; isComplexMat(b) = Bool.true; cmatAntiComm(a, b) } ~
+   { : isExactMV(a) = Bool.true; isExactMV(b) = Bool.true; egaAnticomm(a, b) } ~
+   { : @⊥ })(unit)
 };
 
 `sciwConj = { Any`x ~>> Any :
-  ({ : isExactMV(x) = Bool.true; egaConj1(x) } ~
+  ({ : isComplexMat(x) = Bool.true; cmatConj(x) } ~
+   { : isExactMV(x) = Bool.true; egaConj1(x) } ~
    { : isExactNum(x) = Bool.true; cfConj(x) } ~
    { : @⊥ })(unit)
 };

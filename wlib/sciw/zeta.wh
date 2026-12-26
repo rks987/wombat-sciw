@@ -1,0 +1,668 @@
+# wlib/sciw/zeta.wh -- Spectral Number Theory, Prolate Spheroidal Wave Functions,
+#                      Fuchs Ladder, Riemann-Weil Explicit Formula & Semilocal Weil Form
+#
+# Implements Connes & Khalkhali, "Spectral Frontiers" (Ch. 13.3-13.14):
+#   - Prolate spheroidal wave operator W_lambda = -d/dx((lambda^2 - x^2) d/dx) + (2*pi*lambda*x)^2
+#     in the orthonormal Legendre basis (both Float64 and arbitrary-precision BigFloat!)
+#   - Time-frequency uncertainty operator U_lambda = 2 - P_lambda - P_hat_lambda and exact
+#     Fuchs ladder rungs delta_n(lambda) = 1 - |chi_n(lambda)| down to 10^{-60}+ in BigFloat!
+#   - Connes's Wilson-theorem exact formula for pi(n) (Ch. 13.5)
+#   - Riemann's explicit formula reconstructing the prime-counting staircase pi(x)
+#   - High-precision Semilocal Weil Quadratic Form QW_lambda^N (Ch. 13.7 & 13.9) in BigFloat!
+
+%^package wombat.sciw.zeta
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.linalg
+%^import wombat.sciw.bigfloat
+
+`ZETA_PI = 3.14159265358979323846;
+
+# First 20 imaginary parts gamma_k of nontrivial zeros 1/2 + i*gamma_k of Riemann zeta(s)
+`RIEMANN_ZEROS_20 = [
+  14.1347251417346938, 21.0220396387715550, 25.0108575801456888, 30.4248761258595132,
+  32.9350615877391897, 37.5861781588256713, 40.9187190121474952, 43.3270732809149995,
+  48.0051508811671597, 49.7738324776723022, 52.9703214777144606, 56.4462476970633948,
+  59.3470440026023531, 60.8317785246098098, 65.1125440480816067, 67.0798105294941737,
+  69.5464017111739793, 72.0671576744819076, 75.7046906990839331, 77.1448400688748054
+];
+
+# --- Prime Sieve, Mobius Function & Connes's Wilson Formula (Ch. 13.5) ---
+
+`isPrimeNat = { Nat`n ~>> Bool :
+  ({ : n < 2; Bool.false } ~
+   { : n = 2; Bool.true } ~
+   { : intMod(n, 2) = 0; Bool.false } ~
+   { :
+     `ok = local(Bool, Bool.true);
+     `d = local Nat 3;
+     `loop = { :
+       ({ : d.get × d.get > n; unit } ~
+        { : ok.get = Bool.false; unit } ~
+        { :
+          ({ : intMod(n, d.get) = 0; ok := Bool.false } ~ { : unit })(unit);
+          d +:= 2; loop()
+        })(unit)
+     };
+     loop();
+     ok.get
+   })(unit)
+};
+
+`primesUpTo = { Nat`n ~>> List(Nat) :
+  `ps = local List(Nat) [];
+  `k = local Nat 2;
+  `loop = { :
+    ({ : k.get > n; unit } ~
+     { :
+       ({ : isPrimeNat(k.get) = Bool.true; ps := listAppend(ps.get, k.get) } ~ { : unit })(unit);
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  ps.get
+};
+
+`primePiExact = { Nat`n ~>> Nat :
+  primesUpTo(n).length
+};
+
+# Connes's Wilson-theorem exact formula for pi(n) (Ch. 13.5):
+#   pi(n) = floor( sum_{k=1}^n sin^2( pi * (k-1)! / (2k) ) )
+# Uses exact modular residue r_k = (k-1)! mod (2k) so there is zero factorial overflow!
+`connesWilsonPi = { Nat`n ~>> (Nat * Float64) :
+  `terms = local List(Float64) [];
+  `k = local Nat 1;
+  `loop = { :
+    ({ : k.get > n; unit } ~
+     { :
+       `m = 2 × k.get;
+       `fac = local Nat 1;
+       `j = local Nat 2;
+       `fL = { :
+         ({ : j.get >= k.get; unit } ~
+          { : fac := intMod(fac.get × j.get, m); j +:= 1; fL() })(unit)
+       };
+       fL();
+       `ang = floatDiv(ZETA_PI × intToFloat(fac.get), intToFloat(m));
+       `s = mathSin(ang);
+       terms := listAppend(terms.get, s × s);
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  `rawSum = f64Sum(terms.get);
+  (floatToInt(mathFloor(rawSum)), rawSum)
+};
+
+# Mobius function mu(m) for m >= 1
+`mobiusMu = { Nat`m ~>> Int :
+  ({ : m <= 1; 1 } ~
+   { :
+     `rem = local Nat m;
+     `cnt = local Nat 0;
+     `sqFree = local(Bool, Bool.true);
+     `p = local Nat 2;
+     `loop = { :
+       ({ : p.get × p.get > rem.get; unit } ~
+        { : sqFree.get = Bool.false; unit } ~
+        { :
+          ({ : intMod(rem.get, p.get) = 0;
+             rem := rem.get / p.get;
+             cnt +:= 1;
+             ({ : intMod(rem.get, p.get) = 0; sqFree := Bool.false } ~ { : unit })(unit)
+           } ~ { : unit })(unit);
+          p +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     ({ : sqFree.get = Bool.false; 0 } ~
+      { :
+        `tot = ({ : rem.get > 1; cnt.get + 1 } ~ { : cnt.get })(unit);
+        ({ : intMod(tot, 2) = 0; 1 } ~ { : 0 - 1 })(unit)
+      })(unit)
+   })(unit)
+};
+
+# --- Riemann's Explicit Formula for J(x) and pi(x) (Ch. 13.3) ---
+
+# Real logarithmic integral li(x) = gamma + ln(ln x) + sum_{k=1}^{40} (ln x)^k / (k * k!)  for x > 1
+`logIntegralLi = { Float64`x ~>> Float64 :
+  `u = mathLog(x);
+  `eulerG = 0.57721566490153286061;
+  `acc = local(Float64, eulerG + mathLog(mathAbs(u)));
+  `term = local(Float64, 1.0);
+  `k = local Nat 1;
+  `loop = { :
+    ({ : k.get > 50; unit } ~
+     { :
+       term := floatDiv(term.get × u, intToFloat(k.get));
+       acc := acc.get + floatDiv(term.get, intToFloat(k.get));
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  acc.get
+};
+
+# Real part of 2 * Ei((1/2 + i*gamma) * ln x) = li(x^{1/2 + i*gamma}) + li(x^{1/2 - i*gamma})
+# Evaluated via exact power series Ei(z) = gamma + ln(z) + sum_{k>=1} z^k / (k * k!) for |z| <= 20,
+# or asymptotic expansion e^z/z * sum (k!/z^k) for large |z|!
+`reTwoLiRho = { Float64`x * Float64`gam ~>> Float64 :
+  `u = mathLog(x);
+  `zr = 0.5 × u;
+  `zi = gam × u;
+  `zAbs = mathSqrt(zr × zr + zi × zi);
+  `eulerG = 0.57721566490153286061;
+  ({ : zAbs < 28.0;
+     # Convergent series: Re(Ei(z)) = gamma + ln|z| + sum_{k=1}^N Re(z^k) / (k * k!)
+     `acc = local(Float64, eulerG + mathLog(zAbs));
+     `pr = local Float64 1.0;
+     `pi = local Float64 0.0;
+     `k = local Nat 1;
+     `loop = { :
+       ({ : k.get > 95; unit } ~
+        { :
+          `kf = intToFloat(k.get);
+          `nr = floatDiv(pr.get × zr - pi.get × zi, kf);
+          `ni = floatDiv(pr.get × zi + pi.get × zr, kf);
+          pr := nr; pi := ni;
+          acc := acc.get + floatDiv(nr, kf);
+          k +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     2.0 × acc.get
+   } ~
+   { :
+     # Asymptotic expansion Re(2 * e^z / z * sum_{k=0}^{12} k! / z^k)
+     `ex = mathExp(zr);
+     `er = ex × mathCos(zi); `ei = ex × mathSin(zi);
+     `z2 = zr × zr + zi × zi;
+     `invR = floatDiv(zr, z2); `invI = floatDiv(0.0 - zi, z2);
+     `sr = local Float64 1.0; `si = local Float64 0.0;
+     `tr = local Float64 1.0; `ti = local Float64 0.0;
+     `k = local Nat 1;
+     `loop = { :
+       ({ : k.get > 12; unit } ~
+        { :
+          `kf = intToFloat(k.get);
+          `nr = kf × (tr.get × invR - ti.get × invI);
+          `ni = kf × (tr.get × invI + ti.get × invR);
+          tr := nr; ti := ni;
+          sr := sr.get + nr; si := si.get + ni;
+          k +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     # (er + i ei) * (invR + i invI) * (sr + i si)
+     `p1r = er × invR - ei × invI;
+     `p1i = er × invI + ei × invR;
+     2.0 × (p1r × sr.get - p1i × si.get)
+   })(unit)
+};
+
+# Riemann prime-power counting function J_K(x) using first K zeta zeros
+`riemannJ = { Float64`x * List(Float64)`zeros ~>> Float64 :
+  ({ : x <= 1.00001; 0.0 } ~
+   { :
+     `osc = local List(Float64) [];
+     for `g in zeros do
+       osc := listAppend(osc.get, reTwoLiRho(x, g))
+     od;
+     # Tail integral int_x^inf dt/(t(t^2-1) ln t) ~ 1 / (2 x^2 ln x) (tiny for x >= 2)
+     `tail = floatDiv(1.0, 2.0 × x × x × mathLog(x));
+     logIntegralLi(x) - f64Sum(osc.get) - mathLog(2.0) + tail
+   })(unit)
+};
+
+# Riemann explicit approximation to pi(x) via Mobius inversion of J_K(x^{1/m})
+`riemannPiExplicit = { Float64`x * List(Float64)`zeros ~>> Float64 :
+  ({ : x < 1.5; 0.0 } ~
+   { :
+     `maxM = floatToInt(mathFloor(floatDiv(mathLog(x), mathLog(2.0)))) + 1;
+     `acc = local List(Float64) [];
+     `m = local Nat 1;
+     `loop = { :
+       ({ : m.get > maxM; unit } ~
+        { :
+          `mu = mobiusMu(m.get);
+          ({ : mu ≠ 0;
+             `xm = mathPow(x, floatDiv(1.0, intToFloat(m.get)));
+             acc := listAppend(acc.get, floatDiv(intToFloat(mu) × riemannJ(xm, zeros), intToFloat(m.get)))
+           } ~ { : unit })(unit);
+          m +:= 1; loop()
+        })(unit)
+     };
+     loop();
+     f64Sum(acc.get)
+   })(unit)
+};
+
+# --- Prolate Spheroidal Wave Operator W_lambda & Fuchs Ladder (Ch. 13.8-13.9) ---
+
+# Even-sector prolate differential operator W_lambda = -d_t((1-t^2)d_t) + c^2 t^2 (c = 2*pi*lambda^2)
+# in orthonormal even Legendre basis P~_{2m}(t) = sqrt(2m + 1/2) P_{2m}(t), m = 0..M-1.
+# Returns (eigenvalues : TensorVal, eigenvectors : TensorVal) in Float64!
+`prolateEvenSystem = { Float64`lam * Nat`nModes ~>> (TensorVal * TensorVal) :
+  `c = 2.0 × ZETA_PI × lam × lam;
+  `c2 = c × c;
+  `rows = local List(List(Float64)) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= nModes; unit } ~
+     { :
+       `k = 2 × i.get;
+       `kf = intToFloat(k);
+       `diag = kf × (kf + 1.0) + c2 × floatDiv(2.0 × kf × kf + 2.0 × kf - 1.0, (2.0 × kf - 1.0) × (2.0 × kf + 3.0));
+       `row = local List(Float64) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= nModes; unit } ~
+          { :
+            `val = ({ : j.get = i.get; diag } ~
+                    { : j.get = i.get + 1;
+                      c2 × floatDiv((kf + 1.0) × (kf + 2.0), (2.0 × kf + 3.0) × mathSqrt((2.0 × kf + 1.0) × (2.0 × kf + 5.0)))
+                    } ~
+                    { : i.get = j.get + 1;
+                      `pf = intToFloat(2 × j.get);
+                      c2 × floatDiv((pf + 1.0) × (pf + 2.0), (2.0 × pf + 3.0) × mathSqrt((2.0 × pf + 1.0) × (2.0 × pf + 5.0)))
+                    } ~
+                    { : 0.0 })(unit);
+            row := listAppend(row.get, val);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       rows := listAppend(rows.get, row.get);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  eigSym(mat(rows.get))
+};
+
+# Evaluate even prolate eigenfunction psi_{2*modeIdx, lambda}(x) for x in [-lam, lam]
+`prolateEvalEven = { TensorVal`vecs * Nat`modeIdx * Float64`lam * Float64`x ~>> Float64 :
+  `nModes = vecs.shape.at(0);
+  `t = floatDiv(x, lam);
+  `invSqrtL = floatDiv(1.0, mathSqrt(lam));
+  # Compute Legendre polynomials P_0(t)..P_{2*(nModes-1)}(t)
+  `pPrev2 = local Float64 1.0;
+  `pPrev1 = local Float64 t;
+  `acc = local(Float64, f64Get(vecs.data, 0 × nModes + modeIdx) × mathSqrt(0.5));
+  `m = local Nat 1;
+  `loop = { :
+    ({ : m.get >= nModes; unit } ~
+     { :
+       # Advance two steps: k = 2m-1, then k = 2m
+       `k1 = 2 × m.get - 1;
+       `k1f = intToFloat(k1);
+       `pOdd = ({ : k1 = 1; t } ~ { : floatDiv((2.0 × k1f - 1.0) × t × pPrev1.get - (k1f - 1.0) × pPrev2.get, k1f) })(unit);
+       `k2 = 2 × m.get;
+       `k2f = intToFloat(k2);
+       `pEven = floatDiv((2.0 × k2f - 1.0) × t × pOdd - (k2f - 1.0) × pPrev1.get, k2f);
+       pPrev2 := pOdd;
+       pPrev1 := pEven;
+       `coeff = f64Get(vecs.data, m.get × nModes + modeIdx);
+       acc := acc.get + coeff × mathSqrt(k2f + 0.5) × pEven;
+       m +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  invSqrtL × acc.get
+};
+
+# Exact Arbitrary-Precision Prolate Spheroidal Operator & Fuchs Ladder delta_{2m}(lambda) in BigFloat!
+# Computes chi_{2m}(lambda) = sqrt(2) * lambda * a_0 / (sum_r a_r * sqrt(2r + 1/2) * P_{2r}(0))
+# and delta_{2m}(lambda) = 1 - |chi_{2m}(lambda)| to full `prec`-bit precision (handles 10^{-60}+!)
+`bfProlateFuchsLadder = { Any`lamIn * Nat`nModes * Nat`prec ~>> (List(Any) * List(Any) * List(Any)) :
+  `lam = bf(lamIn, prec);
+  `pi = bfPi(prec);
+  `two = bfTwo(prec);
+  `one = bfOne(prec);
+  `zero = bfZero(prec);
+  `c = bfMul(bfMul(two, pi), bfMul(lam, lam));
+  `c2 = bfMul(c, c);
+  `rows = local List(List(Any)) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= nModes; unit } ~
+     { :
+       `k = 2 × i.get;
+       `bk = bfFromInt(k, prec);
+       `diag1 = bfMul(bk, bfFromInt(k + 1, prec));
+       `numD = bfFromInt(2 × k × k + 2 × k - 1, prec);
+       `denD = bfFromInt((2 × k - 1) × (2 × k + 3), prec);
+       `diag = bfAdd(diag1, bfMul(c2, bfDiv(numD, denD)));
+       `row = local List(Any) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= nModes; unit } ~
+          { :
+            `val = ({ : j.get = i.get; diag } ~
+                    { : j.get = i.get + 1;
+                      `nm = bfFromInt((k + 1) × (k + 2), prec);
+                      `dn = bfMul(bfFromInt(2 × k + 3, prec), bfSqrt(bfFromInt((2 × k + 1) × (2 × k + 5), prec)));
+                      bfMul(c2, bfDiv(nm, dn))
+                    } ~
+                    { : i.get = j.get + 1;
+                      `kp = 2 × j.get;
+                      `nm = bfFromInt((kp + 1) × (kp + 2), prec);
+                      `dn = bfMul(bfFromInt(2 × kp + 3, prec), bfSqrt(bfFromInt((2 × kp + 1) × (2 × kp + 5), prec)));
+                      bfMul(c2, bfDiv(nm, dn))
+                    } ~
+                    { : zero })(unit);
+            row := listAppend(row.get, val);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       rows := listAppend(rows.get, row.get);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  (`wVals, `vecs) = bfEigSym(rows.get, prec);
+  # Precompute w_r = sqrt(2r + 1/2) * P_{2r}(0), where P_0(0)=1, P_{2r}(0) = -((2r-1)/(2r)) * P_{2r-2}(0)
+  `p0Weights = local List(Any) [];
+  `p2r = local(Any, one);
+  `r = local Nat 0;
+  `wL = { :
+    ({ : r.get >= nModes; unit } ~
+     { :
+       ({ : r.get > 0;
+          `fac = bfDiv(bfFromInt(2 × r.get - 1, prec), bfFromInt(2 × r.get, prec));
+          p2r := bfNeg(bfMul(p2r.get, fac))
+        } ~ { : unit })(unit);
+       `sq = bfSqrt(bfDiv(bfFromInt(4 × r.get + 1, prec), two));
+       p0Weights := listAppend(p0Weights.get, bfMul(sq, p2r.get));
+       r +:= 1; wL()
+     })(unit)
+  };
+  wL();
+  `sqrt2Lam = bfMul(bfSqrt(two), lam);
+  `chis = local List(Any) [];
+  `deltas = local List(Any) [];
+  `m = local Nat 0;
+  `mL = { :
+    ({ : m.get >= nModes; unit } ~
+     { :
+       `a0 = vecs.at(0).at(m.get);
+       `h0 = local(Any, zero);
+       `ri = local Nat 0;
+       `sL = { :
+         ({ : ri.get >= nModes; unit } ~
+          { :
+            h0 := bfAdd(h0.get, bfMul(vecs.at(ri.get).at(m.get), p0Weights.get.at(ri.get)));
+            ri +:= 1; sL()
+          })(unit)
+       };
+       sL();
+       `chi = bfDiv(bfMul(sqrt2Lam, a0), h0.get);
+       `del = bfSub(one, bfAbs(chi));
+       chis := listAppend(chis.get, chi);
+       deltas := listAppend(deltas.get, del);
+       m +:= 1; mL()
+     })(unit)
+  };
+  mL();
+  (wVals, chis.get, deltas.get)
+};
+
+# Fuchs asymptotic formula (Ch. 13.9 eq. 13.17):
+#   delta_n(lambda) ~ (2 * sqrt(pi) * 8^n * (2*pi)^{n+1/2} / n!) * lambda^{2n+1} * exp(-4*pi*lambda^2)
+`bfFuchsAsymptotic = { Nat`n * Any`lamIn * Nat`prec ~>> Any :
+  `lam = bf(lamIn, prec);
+  `pi = bfPi(prec);
+  `twoPi = bfMul(bfTwo(prec), pi);
+  `lam2 = bfMul(lam, lam);
+  `fac = local(Any, bfOne(prec));
+  `k = local Nat 2;
+  `fL = { : ({ : k.get > n; unit } ~ { : fac := bfMul(fac.get, bfFromInt(k.get, prec)); k +:= 1; fL() })(unit) };
+  fL();
+  `p8 = bfPow(bfFromInt(8, prec), n);
+  `p2pi = bfMul(bfPow(twoPi, n), bfSqrt(twoPi));
+  `pLam = bfMul(bfPow(lam2, n), lam);
+  `expTerm = bfExp(bfNeg(bfMul(bfFromInt(4, prec), bfMul(pi, lam2))));
+  `num = bfMul(bfMul(bfTwo(prec), bfSqrt(pi)), bfMul(bfMul(p8, p2pi), bfMul(pLam, expTerm)));
+  bfDiv(num, fac.get)
+};
+
+# --- Arbitrary-Precision Semilocal Weil Quadratic Form QW_lambda^N (Ch. 13.7 & 13.9) ---
+# Exact cosine-basis matrix A_lambda^+ on L^2_ev([lambda^{-1}, lambda], d^*u) in BigFloat!
+# Uses exact analytic formulas for pole terms, prime-power terms (p^m < lambda^2),
+# and high-order BigFloat Gauss-Legendre quadrature for the smooth archimedean integral W_infty!
+
+# Exact overlap I_{jk}(y) = int_{-L+y}^L e_j(s) e_k(s-y) ds in BigFloat for y in [0, 2L]
+`bfWeilOverlap = { Nat`j * Nat`k * Any`y * Any`bigL * Any`pi * Nat`prec ~>> Any :
+  `two = bfTwo(prec);
+  `one = bfOne(prec);
+  `twoL = bfMul(two, bigL);
+  ({ : j = 0; k = 0;
+     bfSub(one, bfDiv(y, twoL))
+   } ~
+   { : k = 0;
+     `theta = bfDiv(bfMul(pi, y), bigL);
+     `s = bfSin(bfMul(bfFromInt(j, prec), theta));
+     `den = bfMul(bfSqrt(two), bfMul(bfFromInt(j, prec), pi));
+     `v = bfDiv(s, den);
+     ({ : intMod(j + 1, 2) = 1; bfNeg(v) } ~ { : v })(unit)
+   } ~
+   { : j = 0;
+     `theta = bfDiv(bfMul(pi, y), bigL);
+     `s = bfSin(bfMul(bfFromInt(k, prec), theta));
+     `den = bfMul(bfSqrt(two), bfMul(bfFromInt(k, prec), pi));
+     `v = bfDiv(s, den);
+     ({ : intMod(k + 1, 2) = 1; bfNeg(v) } ~ { : v })(unit)
+   } ~
+   { : j = k;
+     `theta = bfDiv(bfMul(pi, y), bigL);
+     `jt = bfMul(bfFromInt(j, prec), theta);
+     `t1 = bfMul(bfSub(one, bfDiv(y, twoL)), bfCos(jt));
+     `t2 = bfDiv(bfSin(jt), bfMul(bfFromInt(2 × j, prec), pi));
+     bfSub(t1, t2)
+   } ~
+   { :
+     `theta = bfDiv(bfMul(pi, y), bigL);
+     `bj = bfFromInt(j, prec); `bk = bfFromInt(k, prec);
+     `num = bfSub(bfMul(bj, bfSin(bfMul(bj, theta))), bfMul(bk, bfSin(bfMul(bk, theta))));
+     `den = bfMul(pi, bfFromInt(j × j - k × k, prec));
+     `v = bfDiv(num, den);
+     ({ : intMod(j + k + 1, 2) = 1; bfNeg(v) } ~ { : v })(unit)
+   })(unit)
+};
+
+# Assemble and diagonalize the even semilocal Weil matrix QW_lambda^+ of size (nModes x nModes)
+# in arbitrary-precision BigFloat (`prec` bits, `nQuad` Gauss-Legendre nodes for W_infty)!
+# Returns (eigenvalues : List(BigFloat), eigenvectors : List(List(BigFloat)), primesUsed : List(Nat))
+`bfWeilEvenSpectrum = { Any`lamIn * Nat`nModes * Nat`nQuad * Nat`prec ~>> (List(Any) * List(List(Any)) * List(Nat)) :
+  `lam = bf(lamIn, prec);
+  `lam2 = bfMul(lam, lam);
+  `bigL = bfLog(lam);
+  `twoL = bfMul(bfTwo(prec), bigL);
+  `pi = bfPi(prec);
+  `one = bfOne(prec);
+  `two = bfTwo(prec);
+  `zero = bfZero(prec);
+  `half = bfHalf(prec);
+  `quarter = bfDiv(one, bfFromInt(4, prec));
+
+  # 1. Precompute pole vector c_k = int_{-L}^L e_k(t) cosh(t/2) dt
+  `halfL = bfMul(half, bigL);
+  `ep = bfExp(halfL);
+  `em = bfDiv(one, ep);
+  `sinhHalfL = bfMul(half, bfSub(ep, em));
+  `sqrtL = bfSqrt(bigL);
+  `cPole = local List(Any) [];
+  `k = local Nat 0;
+  `cL = { :
+    ({ : k.get >= nModes; unit } ~
+     { :
+       `ck = ({ : k.get = 0;
+                bfDiv(bfMul(bfFromInt(4, prec), sinhHalfL), bfSqrt(twoL))
+              } ~
+              { :
+                `om = bfDiv(bfMul(bfFromInt(k.get, prec), pi), bigL);
+                `den = bfMul(sqrtL, bfAdd(quarter, bfMul(om, om)));
+                `v = bfDiv(sinhHalfL, den);
+                ({ : intMod(k.get, 2) = 1; bfNeg(v) } ~ { : v })(unit)
+              })(unit);
+       cPole := listAppend(cPole.get, ck);
+       k +:= 1; cL()
+     })(unit)
+  };
+  cL();
+
+  # 2. Collect prime powers p^m < lambda^2 with weights w_{p,m} = 2 * log(p) * p^{-m/2}
+  `maxInt = floatToInt(mathFloor(bfToFloat(lam2)));
+  `ps = primesUpTo(maxInt);
+  `usedPrimes = local List(Nat) [];
+  `pYs = local List(Any) [];
+  `pWs = local List(Any) [];
+  `lam2Lim = bfSub(lam2, bfFromStr("1e-20", prec));
+  for `p in ps do
+    `bp = bfFromInt(p, prec);
+    ({ : bfLt(bp, lam2Lim) = Bool.true;
+       usedPrimes := listAppend(usedPrimes.get, p);
+       `logP = bfLog(bp);
+       `pm = local(Any, bp);
+       `pmHalf = local(Any, bfSqrt(bp));
+       `pLoop = { :
+         ({ : bfGe(pm.get, lam2Lim) = Bool.true; unit } ~
+          { :
+            pYs := listAppend(pYs.get, bfLog(pm.get));
+            pWs := listAppend(pWs.get, bfDiv(bfMul(two, logP), pmHalf.get));
+            pm := bfMul(pm.get, bp);
+            pmHalf := bfMul(pmHalf.get, bfSqrt(bp));
+            pLoop()
+          })(unit)
+       };
+       pLoop()
+     } ~ { : unit })(unit)
+  od;
+
+  # 3. Precompute Gauss-Legendre nodes y_q in (0, 2L) and archimedean kernel weights w_q * e^{y_q/2} / sinh(y_q)
+  (`glX, `glW) = bfGaussLegendre(nQuad, prec);
+  `qYs = local List(Any) [];
+  `qKers = local List(Any) [];
+  `qExpNegHalf = local List(Any) [];
+  `qi = local Nat 0;
+  `qL = { :
+    ({ : qi.get >= nQuad; unit } ~
+     { :
+       # Map [-1, 1] -> [0, 2L]: y = L * (1 + x), dy = L * dx
+       `yq = bfMul(bigL, bfAdd(one, glX.at(qi.get)));
+       `wq = bfMul(bigL, glW.at(qi.get));
+       `ey = bfExp(yq);
+       `emy = bfDiv(one, ey);
+       `sinhY = bfMul(half, bfSub(ey, emy));
+       `ehalf = bfExp(bfMul(half, yq));
+       `emhalf = bfDiv(one, ehalf);
+       qYs := listAppend(qYs.get, yq);
+       qKers := listAppend(qKers.get, bfDiv(bfMul(wq, ehalf), sinhY));
+       qExpNegHalf := listAppend(qExpNegHalf.get, emhalf);
+       qi +:= 1; qL()
+     })(unit)
+  };
+  qL();
+
+  # 4. Diagonal archimedean constant: log(4*pi) + gamma - log((lambda^2 + 1) / (lambda^2 - 1))
+  `archConst = bfSub(
+    bfAdd(bfLog(bfMul(bfFromInt(4, prec), pi)), bfEulerGamma(prec)),
+    bfLog(bfDiv(bfAdd(lam2, one), bfSub(lam2, one)))
+  );
+
+  # 5. Assemble symmetric nModes x nModes matrix QW_{jk} = 2*c_j*c_k - W_infty(F_{jk}) - sum_p W_p(F_{jk})
+  `matRows = local List(List(Any)) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= nModes; unit } ~
+     { :
+       `row = local List(Any) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= nModes; unit } ~
+          { :
+            `entry = ({ : j.get < i.get; matRows.get.at(j.get).at(i.get) } ~
+             { :
+               # Pole contribution: 2 * c_i * c_j
+               `val = local(Any, bfMul(two, bfMul(cPole.get.at(i.get), cPole.get.at(j.get))));
+               # Subtract prime-power terms
+               `pk = local Nat 0;
+               `pkL = { :
+                 ({ : pk.get >= pYs.get.length; unit } ~
+                  { :
+                    `ov = bfWeilOverlap(i.get, j.get, pYs.get.at(pk.get), bigL, pi, prec);
+                    val := bfSub(val.get, bfMul(pWs.get.at(pk.get), ov));
+                    pk +:= 1; pkL()
+                  })(unit)
+               };
+               pkL();
+               # Subtract archimedean diagonal constant if i == j
+               ({ : i.get = j.get; val := bfSub(val.get, archConst) } ~ { : unit })(unit);
+               # Subtract archimedean integral int_0^{2L} (I_{ij}(y) - delta_{ij} e^{-y/2}) * e^{y/2} / sinh(y) dy
+               `archInt = local(Any, zero);
+               `qq = local Nat 0;
+               `qqL = { :
+                 ({ : qq.get >= nQuad; unit } ~
+                  { :
+                    `ov = bfWeilOverlap(i.get, j.get, qYs.get.at(qq.get), bigL, pi, prec);
+                    `diff = ({ : i.get = j.get; bfSub(ov, qExpNegHalf.get.at(qq.get)) } ~ { : ov })(unit);
+                    archInt := bfAdd(archInt.get, bfMul(diff, qKers.get.at(qq.get)));
+                    qq +:= 1; qqL()
+                  })(unit)
+               };
+               qqL();
+               bfSub(val.get, archInt.get)
+             })(unit);
+            row := listAppend(row.get, entry);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       matRows := listAppend(matRows.get, row.get);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+
+  (`evals, `evecs) = bfEigSym(matRows.get, prec);
+  (evals, evecs, usedPrimes.get)
+};
+
+# Evaluate the Mellin transform M(xi)(t) = int_{-L}^L xi(u) cos(t * u) du of an even ground-state
+# eigenvector `vecCol` of QW_lambda^+ (whose real zeros approximate Riemann zeta zeros gamma_k!)
+`weilGroundMellin = { List(Float64)`coeffs * Float64`lam * Float64`t ~>> Float64 :
+  `bigL = mathLog(lam);
+  `n = coeffs.length;
+  `acc = local List(Float64) [];
+  # k = 0: (1/sqrt(2L)) * 2 * sin(t*L) / t
+  `c0 = coeffs.at(0);
+  `m0 = ({ : mathAbs(t) < 0.000000001; floatDiv(2.0 × bigL, mathSqrt(2.0 × bigL)) } ~
+         { : floatDiv(2.0 × mathSin(t × bigL), t × mathSqrt(2.0 × bigL)) })(unit);
+  acc := listAppend(acc.get, c0 × m0);
+  `sqrtL = mathSqrt(bigL);
+  `k = local Nat 1;
+  `loop = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       # int_{-L}^L cos(k*pi*u/L) cos(t*u) du = (-1)^k * 2 * t * sin(t*L) / (t^2 - (k*pi/L)^2)
+       `om = floatDiv(intToFloat(k.get) × ZETA_PI, bigL);
+       `d2 = t × t - om × om;
+       `mk = ({ : mathAbs(d2) < 0.000000001; sqrtL } ~
+              { :
+                `sgn = ({ : intMod(k.get, 2) = 1; 0.0 - 1.0 } ~ { : 1.0 })(unit);
+                floatDiv(sgn × 2.0 × t × mathSin(t × bigL), sqrtL × d2)
+              })(unit);
+       acc := listAppend(acc.get, coeffs.at(k.get) × mk);
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  f64Sum(acc.get)
+};
+
+%^export all

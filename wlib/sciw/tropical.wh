@@ -1,0 +1,435 @@
+# wlib/sciw/tropical.wh -- Characteristic-One Semifield R_+^max, Tropical Linear Algebra,
+#                          Maslov Dequantization & Legendre-Fenchel Idempotent Duality
+#
+# Implements Connes & Khalkhali, "Spectral Frontiers" (Ch. 12.8):
+#   - Max-plus tropical semifield (R ∪ {-∞}, ⊕ = max, ⊙ = +)
+#   - Maslov dequantization (x^{1/eps} + y^{1/eps})^eps -> max(x, y)
+#   - Tropical matrix multiplication, Gondran-Minoux bideterminant (det+, det-),
+#     and Tropical Cayley-Hamilton theorem p_+(A) = p_-(A)
+#   - Discrete Legendre-Fenchel transform (= idempotent Fourier transform) for
+#     classical thermodynamic potentials U <-> F <-> H <-> G
+
+%^package wombat.sciw.tropical
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.linalg
+
+`TropicalVal = < :
+  `isNegInf : Bool;
+  `val : Float64;
+>;
+
+`isTropicalVal = { Any`x =>> Bool : valTag(x) == "struct:TropicalVal" };
+
+`trop = { Any`x ~>> TropicalVal :
+  ({ : isTropicalVal(x) = Bool.true; x } ~
+   { : @<TropicalVal : isNegInf = Bool.false; val = asFloatVal(x);> })(unit)
+};
+
+`tropZero = @<TropicalVal : isNegInf = Bool.true; val = 0.0;>;
+`tropOne  = @<TropicalVal : isNegInf = Bool.false; val = 0.0;>;
+
+`tropAdd = { TropicalVal`a * TropicalVal`b ~>> TropicalVal :
+  ({ : a.isNegInf = Bool.true; b } ~
+   { : b.isNegInf = Bool.true; a } ~
+   { : a.val >= b.val; a } ~
+   { : b })(unit)
+};
+
+`tropMul = { TropicalVal`a * TropicalVal`b ~>> TropicalVal :
+  ({ : a.isNegInf = Bool.true; tropZero } ~
+   { : b.isNegInf = Bool.true; tropZero } ~
+   { : @<TropicalVal : isNegInf = Bool.false; val = a.val + b.val;> })(unit)
+};
+
+`tropInv = { TropicalVal`a ~>> TropicalVal :
+  a.isNegInf = Bool.false;
+  @<TropicalVal : isNegInf = Bool.false; val = 0.0 - a.val;>
+};
+
+`tropDiv = { TropicalVal`a * TropicalVal`b ~>> TropicalVal :
+  tropMul(a, tropInv(b))
+};
+
+`tropPow = { TropicalVal`a * Int`k ~>> TropicalVal :
+  ({ : k = 0; tropOne } ~
+   { : a.isNegInf = Bool.true; tropZero } ~
+   { : @<TropicalVal : isNegInf = Bool.false; val = intToFloat(k) × a.val;> })(unit)
+};
+
+`tropEq = { TropicalVal`a * TropicalVal`b * Float64`tol ~>> Bool :
+  ({ : a.isNegInf = Bool.true; b.isNegInf = Bool.true; Bool.true } ~
+   { : a.isNegInf = Bool.false; b.isNegInf = Bool.false;
+     mathAbs(a.val - b.val) <=? tol
+   } ~
+   { : Bool.false })(unit)
+};
+
+# --- Maslov Dequantization (Ch. 12.8) ---
+# On R_+: x ⊕_eps y = (x^{1/eps} + y^{1/eps})^eps -> max(x, y) as eps -> 0+
+`maslovAdd = { Float64`x * Float64`y * Float64`eps ~>> Float64 :
+  `mx = ({ : x >= y; x } ~ { : y })(unit);
+  `mn = ({ : x >= y; y } ~ { : x })(unit);
+  ({ : mx <= 0.0; 0.0 } ~
+   { : mn <= 0.0; mx } ~
+   { :
+     `ratio = floatDiv(mn, mx);
+     `p = floatDiv(1.0, eps);
+     mx × mathPow(1.0 + mathPow(ratio, p), eps)
+   })(unit)
+};
+
+# Log-domain Maslov dequantization: eps * log(exp(a/eps) + exp(b/eps)) -> max(a, b)
+`logMaslovAdd = { Float64`a * Float64`b * Float64`eps ~>> Float64 :
+  `mx = ({ : a >= b; a } ~ { : b })(unit);
+  `mn = ({ : a >= b; b } ~ { : a })(unit);
+  mx + eps × mathLog(1.0 + mathExp(floatDiv(mn - mx, eps)))
+};
+
+# --- Tropical Matrices ---
+
+`tropMat = { List(List(Any))`rows ~>> List(List(TropicalVal)) :
+  `out = local List(List(TropicalVal)) [];
+  for `row in rows do
+    `r = local List(TropicalVal) [];
+    for `x in row do r := listAppend(r.get, trop(x)) od;
+    out := listAppend(out.get, r.get)
+  od;
+  out.get
+};
+
+`tropEye = { Nat`n ~>> List(List(TropicalVal)) :
+  `out = local List(List(TropicalVal)) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `row = local List(TropicalVal) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            row := listAppend(row.get, ({ : i.get = j.get; tropOne } ~ { : tropZero })(unit));
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       out := listAppend(out.get, row.get);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  out.get
+};
+
+`tropMatAdd = { List(List(TropicalVal))`a * List(List(TropicalVal))`b ~>> List(List(TropicalVal)) :
+  `nr = a.length; `nc = a.at(0).length;
+  `out = local List(List(TropicalVal)) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= nr; unit } ~
+     { :
+       `row = local List(TropicalVal) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= nc; unit } ~
+          { :
+            row := listAppend(row.get, tropAdd(a.at(i.get).at(j.get), b.at(i.get).at(j.get)));
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       out := listAppend(out.get, row.get);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  out.get
+};
+
+`tropMatScale = { TropicalVal`s * List(List(TropicalVal))`a ~>> List(List(TropicalVal)) :
+  `out = local List(List(TropicalVal)) [];
+  for `row in a do
+    `nr = local List(TropicalVal) [];
+    for `x in row do nr := listAppend(nr.get, tropMul(s, x)) od;
+    out := listAppend(out.get, nr.get)
+  od;
+  out.get
+};
+
+`tropMatMul = { List(List(TropicalVal))`a * List(List(TropicalVal))`b ~>> List(List(TropicalVal)) :
+  `m = a.length; `k = a.at(0).length; `n = b.at(0).length;
+  b.length = k;
+  `out = local List(List(TropicalVal)) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= m; unit } ~
+     { :
+       `row = local List(TropicalVal) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            `acc = local(TropicalVal, tropZero);
+            `p = local Nat 0;
+            `pL = { :
+              ({ : p.get >= k; unit } ~
+               { :
+                 acc := tropAdd(acc.get, tropMul(a.at(i.get).at(p.get), b.at(p.get).at(j.get)));
+                 p +:= 1; pL()
+               })(unit)
+            };
+            pL();
+            row := listAppend(row.get, acc.get);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       out := listAppend(out.get, row.get);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  out.get
+};
+
+`tropMatPow = { List(List(TropicalVal))`a * Nat`k ~>> List(List(TropicalVal)) :
+  `n = a.length;
+  `res = local(List(List(TropicalVal)), tropEye(n));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= k; unit } ~
+     { : res := tropMatMul(res.get, a); i +:= 1; loop() })(unit)
+  };
+  loop();
+  res.get
+};
+
+`tropMatEq = { List(List(TropicalVal))`a * List(List(TropicalVal))`b * Float64`tol ~>> Bool :
+  `nr = a.length; `nc = a.at(0).length;
+  `ok = local(Bool, Bool.true);
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= nr; unit } ~
+     { :
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= nc; unit } ~
+          { :
+            ({ : tropEq(a.at(i.get).at(j.get), b.at(i.get).at(j.get), tol) = Bool.false; ok := Bool.false } ~
+             { : unit })(unit);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  ok.get
+};
+
+# --- Gondran-Minoux Bideterminant (det+, det-) & Tropical Cayley-Hamilton ---
+
+# Parity (0 = even, 1 = odd) of a permutation list of indices
+`permInversionParity = { List(Nat)`p ~>> Nat :
+  `n = p.length;
+  `inv = local Nat 0;
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `j = local Nat (i.get + 1);
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            ({ : p.at(i.get) > p.at(j.get); inv +:= 1 } ~ { : unit })(unit);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  intMod(inv.get, 2)
+};
+
+# Generate all permutations of a small list `xs` (used for n <= 6)
+`allPermsRef = static(Any, unit);
+`allPerms = { List(Nat)`xs ~>> List(List(Nat)) :
+  `self = allPermsRef.get;
+  ({ : xs.length = 0; [[]] } ~
+   { :
+     `res = local List(List(Nat)) [];
+     `i = local Nat 0;
+     `iL = { :
+       ({ : i.get >= xs.length; unit } ~
+        { :
+          `head = xs.at(i.get);
+          `rest = local List(Nat) [];
+          `j = local Nat 0;
+          `jL = { :
+            ({ : j.get >= xs.length; unit } ~
+             { :
+               ({ : j.get ≠ i.get; rest := listAppend(rest.get, xs.at(j.get)) } ~ { : unit })(unit);
+               j +:= 1; jL()
+             })(unit)
+          };
+          jL();
+          `subs = self(rest.get);
+          for `s in subs do
+            res := listAppend(res.get, listConcat([head], s))
+          od;
+          i +:= 1; iL()
+        })(unit)
+     };
+     iL();
+     res.get
+   })(unit)
+};
+allPermsRef := allPerms;
+
+# Gondran-Minoux bideterminant (detPlus, detMinus) of an n x n tropical matrix
+`tropBidet = { List(List(TropicalVal))`a ~>> (TropicalVal * TropicalVal) :
+  `n = a.length;
+  `idx = listRange(n);
+  `perms = allPerms(idx);
+  `dp = local(TropicalVal, tropZero);
+  `dm = local(TropicalVal, tropZero);
+  for `p in perms do
+    `prod = local(TropicalVal, tropOne);
+    `i = local Nat 0;
+    `iL = { :
+      ({ : i.get >= n; unit } ~
+       { :
+         prod := tropMul(prod.get, a.at(i.get).at(p.at(i.get)));
+         i +:= 1; iL()
+       })(unit)
+    };
+    iL();
+    ({ : permInversionParity(p) = 0; dp := tropAdd(dp.get, prod.get) } ~
+     { : dm := tropAdd(dm.get, prod.get) })(unit)
+  od;
+  (dp.get, dm.get)
+};
+
+# Tropical characteristic polynomial (cPlus, cMinus) of degree n:
+#   cPlus[k]  = coefficient of x^k with even cycle count (positive side of Cayley-Hamilton)
+#   cMinus[k] = coefficient of x^k with odd  cycle count (negative side of Cayley-Hamilton)
+# Theorem (Gondran-Minoux): sum_{k=0}^n cPlus[k] ⊙ A^k = sum_{k=0}^n cMinus[k] ⊙ A^k!
+`tropCharPoly = { List(List(TropicalVal))`a ~>> (List(TropicalVal) * List(TropicalVal)) :
+  `n = a.length;
+  `cPlus = local List(TropicalVal) [];
+  `cMinus = local List(TropicalVal) [];
+  `k = local Nat 0;
+  `initL = { :
+    ({ : k.get > n; unit } ~
+     { :
+       cPlus := listAppend(cPlus.get, ({ : k.get = n; tropOne } ~ { : tropZero })(unit));
+       cMinus := listAppend(cMinus.get, tropZero);
+       k +:= 1; initL()
+     })(unit)
+  };
+  initL();
+  # Iterate over all non-empty subsets mask in 1..(2^n - 1)
+  `totalMasks = bitShl(1, n);
+  `mask = local Nat 1;
+  `mL = { :
+    ({ : mask.get >= totalMasks; unit } ~
+     { :
+       `sub = local List(Nat) [];
+       `b = local Nat 0;
+       `bL = { :
+         ({ : b.get >= n; unit } ~
+          { :
+            ({ : bitAnd(mask.get, bitShl(1, b.get)) ≠ 0; sub := listAppend(sub.get, b.get) } ~ { : unit })(unit);
+            b +:= 1; bL()
+          })(unit)
+       };
+       bL();
+       `m = sub.length;
+       `deg = n - m;
+       # Extract m x m principal submatrix
+       `subMat = local List(List(TropicalVal)) [];
+       for `ri in sub.get do
+         `row = local List(TropicalVal) [];
+         for `ci in sub.get do row := listAppend(row.get, a.at(ri).at(ci)) od;
+         subMat := listAppend(subMat.get, row.get)
+       od;
+       (`dp, `dm) = tropBidet(subMat.get);
+       # Sign of (-1)^m * sgn(sigma): if m is even, dp -> plus & dm -> minus; if m is odd, flipped!
+       ({ : intMod(m, 2) = 0;
+          cPlus := listSetAt(cPlus.get, deg, tropAdd(cPlus.get.at(deg), dp));
+          cMinus := listSetAt(cMinus.get, deg, tropAdd(cMinus.get.at(deg), dm))
+        } ~
+        { :
+          cPlus := listSetAt(cPlus.get, deg, tropAdd(cPlus.get.at(deg), dm));
+          cMinus := listSetAt(cMinus.get, deg, tropAdd(cMinus.get.at(deg), dp))
+        })(unit);
+       mask +:= 1; mL()
+     })(unit)
+  };
+  mL();
+  (cPlus.get, cMinus.get)
+};
+
+`tropEvalMatPoly = { List(TropicalVal)`coeffs * List(List(TropicalVal))`a ~>> List(List(TropicalVal)) :
+  `n = a.length;
+  `deg = coeffs.length;
+  # Zero tropical matrix
+  `zRow = local List(TropicalVal) [];
+  `j = local Nat 0;
+  `zL = { : ({ : j.get >= n; unit } ~ { : zRow := listAppend(zRow.get, tropZero); j +:= 1; zL() })(unit) };
+  zL();
+  `acc = local List(List(TropicalVal)) [];
+  `i = local Nat 0;
+  `aL = { : ({ : i.get >= n; unit } ~ { : acc := listAppend(acc.get, zRow.get); i +:= 1; aL() })(unit) };
+  aL();
+  `apow = local(List(List(TropicalVal)), tropEye(n));
+  `k = local Nat 0;
+  `kL = { :
+    ({ : k.get >= deg; unit } ~
+     { :
+       `term = tropMatScale(coeffs.at(k.get), apow.get);
+       acc := tropMatAdd(acc.get, term);
+       ({ : k.get + 1 < deg; apow := tropMatMul(apow.get, a) } ~ { : unit })(unit);
+       k +:= 1; kL()
+     })(unit)
+  };
+  kL();
+  acc.get
+};
+
+# --- Discrete Legendre-Fenchel Transform (= Idempotent Fourier Transform, Ch. 12.8) ---
+# f*(p) = sup_i (p * x_i - f_i)
+`legendreTransform = { List(Any)`xs * List(Any)`fs * List(Any)`ps ~>> List(Float64) :
+  `n = xs.length;
+  fs.length = n;
+  n > 0;
+  `out = local List(Float64) [];
+  for `pRaw in ps do
+    `p = asFloatVal(pRaw);
+    `best = local(Float64, p × asFloatVal(xs.at(0)) - asFloatVal(fs.at(0)));
+    `i = local Nat 1;
+    `iL = { :
+      ({ : i.get >= n; unit } ~
+       { :
+         `v = p × asFloatVal(xs.at(i.get)) - asFloatVal(fs.at(i.get));
+         ({ : v > best.get; best := v } ~ { : unit })(unit);
+         i +:= 1; iL()
+       })(unit)
+    };
+    iL();
+    out := listAppend(out.get, best.get)
+  od;
+  out.get
+};
+
+`tropToLatex = { TropicalVal`t ~>> String :
+  ({ : t.isNegInf = Bool.true; "-\\infty" } ~ { : floatFormat(t.val) })(unit)
+};
+
+%^export all

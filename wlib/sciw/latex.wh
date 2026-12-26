@@ -14,6 +14,9 @@
 %^import wombat.sciw.ga_ext
 %^import wombat.sciw.ad
 %^import wombat.sciw.cas
+%^import wombat.sciw.complex_la
+%^import wombat.sciw.bigfloat
+%^import wombat.sciw.tropical
 %^import wombat.sciw.torsor
 %^import wombat.sciw.sym
 
@@ -52,11 +55,20 @@
   ({ : t = "bool"; ({ : v = Bool.true; "\\mathrm{true}" } ~ { : "\\mathrm{false}" })(unit) } ~
    { : t = "int"; toString(v) } ~
    { : t = "float"; floatFormat(v) } ~
+   { : t = "bigfloat"; bfToLatex(v) } ~
    { : t = "str";
      ({ : inTable = Bool.true; latexEscapeText(v) } ~
       { : "\\text{" + latexEscapeText(v) + "}" })(unit)
    } ~
    { : t = "struct:CFrac"; cfToLatex(v, Bool.true) } ~
+   { : t = "struct:ComplexMat"; cmatToLatex(v) } ~
+   { : t = "struct:TropicalVal"; tropToLatex(v) } ~
+   { : t = "struct:SpectralTripleVal";
+     "(\\mathcal{A},\\,\\mathcal{H}_{" + toString(v.dimH) + "},\\,D_{\\text{" + latexEscapeText(v.name) + "}})"
+   } ~
+   { : t = "struct:FredholmModuleVal";
+     "(\\mathcal{A},\\,\\mathcal{H},\\,F_{\\text{" + latexEscapeText(v.name) + "}})"
+   } ~
    { : t = "struct:IntervalVal"; ivToLatex(v) } ~
    { : t = "struct:DualVal"; dualToLatex(v) } ~
    { : t = "struct:LCVal"; lcToLatex(v) } ~

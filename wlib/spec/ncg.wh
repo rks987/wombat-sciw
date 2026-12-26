@@ -1,0 +1,84 @@
+%/include wombat.wh
+# wlib/spec/ncg.wh -- Topos-Founded Noncommutative Geometry & Spectral Triples
+#
+# Formalizes Connes & Khalkhali's Spectral Paradigm ("Spectral Frontiers", Ch. 14-16):
+#   - StarAlgebra & CStarAlgebra (Gelfand-Naimark duality: noncommutative spaces)
+#   - OperatorSystem (Connes-van Suijlekom spectral truncations P_Λ A P_Λ)
+#   - SpectralTriple (A, H, D) and RealSpectralTriple (A, H, D; J, γ) with
+#     KO-dimension mod 8 sign table (ε, ε', ε''), order-0 and order-1 conditions
+#   - FredholmModule (A, H, F) and CyclicCocycleSpec (quantized calculus, Ch. 15)
+
+%^package wombat.spec.ncg
+
+`StarAlgebraSpec = < :
+  $base = `A : Type;
+  `zero : A;
+  `one  : A;
+  `add  : A * A =>> A;
+  `mul  : A * A =>> A;
+  `adj  : A =>> A;
+  `mulAssoc% : ∀%{ A`x * A`y * A`z =>> Prop : mul(x, mul(y, z)) =% mul(mul(x, y), z) };
+  `adjInvol% : ∀%{ A`x =>> Prop : adj(adj(x)) =% x };
+  `adjAnti%  : ∀%{ A`x * A`y =>> Prop : adj(mul(x, y)) =% mul(adj(y), adj(x)) };
+  `adjAdd%   : ∀%{ A`x * A`y =>> Prop : adj(add(x, y)) =% add(adj(x), adj(y)) };
+>;
+
+# Operator system (unital self-adjoint subspace of B(H), closed under * but not
+# necessarily under multiplication -- the home of Connes-van Suijlekom truncations!)
+`OperatorSystemSpec = < :
+  $base = `E : Type;
+  `zero : E;
+  `one  : E;
+  `add  : E * E =>> E;
+  `adj  : E =>> E;
+  `adjOne%   : adj(one) =% one;
+  `adjInvol% : ∀%{ E`x =>> Prop : adj(adj(x)) =% x };
+  `adjAdd%   : ∀%{ E`x * E`y =>> Prop : adj(add(x, y)) =% add(adj(x), adj(y)) };
+>;
+
+# Spectral triple (A, H, D): noncommutative Riemannian geometry
+`SpectralTripleSpec(``Alg:StarAlgebraSpec) = < :
+  `Op    : Type;
+  `rep   : Alg.A =>> Op;
+  `dirac : Op;
+  `opMul : Op * Op =>> Op;
+  `opAdd : Op * Op =>> Op;
+  `opSub : Op * Op =>> Op;
+  `opAdj : Op =>> Op;
+  `diracSelfAdj% : opAdj(dirac) =% dirac;
+  `repHom% : ∀%{ Alg.A`a * Alg.A`b =>> Prop :
+    rep(Alg.mul(a, b)) =% opMul(rep(a), rep(b))
+  };
+  `repStar% : ∀%{ Alg.A`a =>> Prop :
+    rep(Alg.adj(a)) =% opAdj(rep(a))
+  };
+>;
+
+# Real spectral triple (A, H, D; J, γ) with KO-dimension mod 8 signs (ε, ε', ε''),
+# zero-order condition [a, b^0] = 0 and first-order condition [[D, a], b^0] = 0
+`RealSpectralTripleSpec(``Alg:StarAlgebraSpec) = < SpectralTripleSpec(Alg) :
+  `opZero  : Op;
+  `oppRep  : Alg.A =>> Op;   # b^0 = J * rep(b)^* * J^{-1}
+  `commOp  : Op * Op =>> Op; # [X, Y] = X Y - Y X
+  `koDim   : Nat;            # KO-dimension mod 8 (e.g. 6 for Standard Model finite space)
+  `order0% : ∀%{ Alg.A`a * Alg.A`b =>> Prop :
+    commOp(rep(a), oppRep(b)) =% opZero
+  };
+  `order1% : ∀%{ Alg.A`a * Alg.A`b =>> Prop :
+    commOp(commOp(dirac, rep(a)), oppRep(b)) =% opZero
+  };
+>;
+
+# Fredholm module (A, H, F) for quantized calculus: F = F^*, F^2 = 1
+`FredholmModuleSpec(``Alg:StarAlgebraSpec) = < :
+  `Op    : Type;
+  `opOne : Op;
+  `rep   : Alg.A =>> Op;
+  `F     : Op;
+  `opMul : Op * Op =>> Op;
+  `opAdj : Op =>> Op;
+  `fSelfAdj% : opAdj(F) =% F;
+  `fSquareOne% : opMul(F, F) =% opOne;
+>;
+
+%^export all

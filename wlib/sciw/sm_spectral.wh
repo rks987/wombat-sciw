@@ -1,0 +1,500 @@
+# wlib/sciw/sm_spectral.wh -- Unified 32D (1-Gen) & 96D (3-Gen) KO-Dim 6 Finite Spectral
+#                             Triple Bridging Connes-Khalkhali (Ch. 16), Hamilton-McMaken
+#                             (Cl(11,1) / Spin(10)), Baez (E_7 3 Generations), and Lasenby (STA-O)
+#
+# Implements:
+#   - Full 32-dimensional 1-generation Hilbert space H_F^(1) = (C^4_weak ⊗ C^4_color) ⊕ antiparticles
+#     matching Hamilton's `spinUp32` = 16_L ⊕ 16_R and each of Baez's 3 ΛC^5 generations in E_7!
+#   - Exact KO-dimension 6 real structure J_F (J^2 = +1, JD = +DJ, J*gamma = -gamma*J) with
+#     grading gamma_F = Gamma_10 ⊕ (-Gamma_10) matching Hamilton's 10D chirality pseudoscalar!
+#   - Exact representations of Pati-Salam A_PS = H_R ⊕ H_L ⊕ M_4(C) and Standard Model
+#     A_SM = C ⊕ H ⊕ M_3(C) on H_F^(1) = C^32 (and 3-generation H_F^(3) = C^96):
+#       * Live verification of Connes's Order-One Selection Theorem (Majorana M_R != 0 breaks
+#         Pati-Salam order-1 and uniquely selects A_SM, while activating Pati-Salam Higgs A_(2)!)
+#       * Automatic derivation of all 16 Standard Model hypercharges Y from unimodularity det(u)=1
+#         and exact agreement Tr[Y^2] = 10/3, Tr[Q^2] = 16/3, sin^2(theta_W) = 3/8!
+#   - 256-bit arbitrary-precision Type-I Seesaw neutrino diagonalization (`bfSeesawSpectrum`),
+#     resolving sub-eV light neutrino masses at M_R ~ 10^14 GeV where Float64 underflows completely!
+#   - Chamseddine-Connes spectral action Higgs invariants (a, b, tree-level m_H vs singlet sigma shift)
+#     and Chamseddine-Connes-Mukhanov higher Heisenberg Clifford punctuation (Y^4 = 1, Z^2 = 1)!
+
+%^package wombat.sciw.sm_spectral
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.linalg
+%^import wombat.sciw.complex_la
+%^import wombat.sciw.bigfloat
+%^import wombat.sciw.spectral
+%^import wombat.sciw.quantum
+%^import wombat.sciw.ode
+
+# --- Elementary 4x4 Matrix Unit E_{r,c} (real or imaginary) ---
+
+`cmatUnit4 = { Nat`r * Nat`c * Float64`vr * Float64`vi ~>> ComplexMat :
+  `k = r × 4 + c;
+  @<ComplexMat :
+    rows = 4; cols = 4;
+    re = f64Set(f64New(16, 0.0), k, vr);
+    im = f64Set(f64New(16, 0.0), k, vi);
+  >
+};
+
+# --- Quaternion 2x2 Embedding q = q0*I + i*q1*sigma_z + i*q2*sigma_y + i*q3*sigma_x ---
+# Standard quaternion basis in M_2(C):
+#   1 -> [[1,0],[0,1]], i -> [[i,0],[0,-i]], j -> [[0,1],[-1,0]], k -> [[0,i],[i,0]]
+`quatMat2 = { Float64`q0 * Float64`q1 * Float64`q2 * Float64`q3 ~>> ComplexMat :
+  cmat(
+    [[q0, q2], [0.0 - q2, q0]],
+    [[q1, q3], [q3, 0.0 - q1]]
+  )
+};
+
+# --- Full 32D 1-Generation Finite Real Spectral Triple Data ---
+# Basis of H_P = C^4_weak ⊗ C^4_color (16 states):
+#   weak index i in {0: up_R, 1: dn_R, 2: up_L, 3: dn_L}
+#   color/lepton index I in {0: lepton, 1: red, 2: green, 3: blue}
+# H_F^(1) = H_P ⊕ H_Pbar = C^32!
+
+# 32x32 Grading gamma_F = (+1 on R, -1 on L) ⊕ (-1 on anti-R, +1 on anti-L)
+# Matches Hamilton's Gamma_10 (-1 on 16_L, +1 on 16_R)!
+`smGamma32 = { Unit`u ~>> ComplexMat :
+  `gWeak = cdiagReal([1.0, 1.0, 0.0 - 1.0, 0.0 - 1.0]);
+  `gP = cmatKron(gWeak, ceye(4));
+  cmatDirectSum(gP, cmatNeg(gP))
+};
+
+# 32x32 Real structure matrix J_M = sigma_x ⊗ I_16 (antiunitary J(psi) = J_M * conj(psi))
+# Satisfies KO-dimension 6: J^2 = +1, J D = +D J, J gamma = -gamma J!
+`smJMat32 = { Unit`u ~>> ComplexMat :
+  cmatKron(pauliX, ceye(16))
+};
+
+# Embed (qR, qL, m4) in H_R ⊕ H_L ⊕ M_4(C) as a 32x32 operator on H_F^(1):
+#   pi(qR, qL, m4) = (diag(qR, qL) ⊗ I_4) ⊕ (I_4 ⊗ m4)
+`smRep32 = { ComplexMat`qR * ComplexMat`qL * ComplexMat`m4 ~>> ComplexMat :
+  `weakBlk = cmatDirectSum(qR, qL);
+  `pBlk = cmatKron(weakBlk, ceye(4));
+  `apBlk = cmatKron(ceye(4), m4);
+  cmatDirectSum(pBlk, apBlk)
+};
+
+# Construct the 32x32 Dirac operator D_F for 1 generation with Yukawa couplings
+# (yNu, yE, yU, yD) and right-handed Majorana neutrino mass mMaj!
+`smDirac32 = { Float64`yNu * Float64`yE * Float64`yU * Float64`yD * Float64`mMaj ~>> ComplexMat :
+  # Weak off-diagonal Yukawa coupling for leptons (I=0) and quarks (I=1,2,3):
+  #   up_R (0) <-> up_L (2), dn_R (1) <-> dn_L (3)
+  `yLepWeak = cmat(
+    [[0.0, 0.0, yNu, 0.0], [0.0, 0.0, 0.0, yE], [yNu, 0.0, 0.0, 0.0], [0.0, yE, 0.0, 0.0]],
+    [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+  );
+  `yQrkWeak = cmat(
+    [[0.0, 0.0, yU, 0.0], [0.0, 0.0, 0.0, yD], [yU, 0.0, 0.0, 0.0], [0.0, yD, 0.0, 0.0]],
+    [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+  );
+  `pLep = cdiagReal([1.0, 0.0, 0.0, 0.0]);
+  `pQrk = cdiagReal([0.0, 1.0, 1.0, 1.0]);
+  `dP = cmatAdd(cmatKron(yLepWeak, pLep), cmatKron(yQrkWeak, pQrk));
+  `dBase = cmatDirectSum(dP, cmatConj(dP));
+  # Majorana block M_R coupling nu_R (index 0 in H_P) <-> anti-nu_R (index 16 in H_Pbar)
+  `reM = local(Any, dBase.re);
+  reM := f64Set(reM.get, 0 × 32 + 16, mMaj);
+  reM := f64Set(reM.get, 16 × 32 + 0, mMaj);
+  @<ComplexMat : rows = 32; cols = 32; re = reM.get; im = dBase.im;>
+};
+
+# Representative generator basis of the Standard Model algebra A_SM = C ⊕ H ⊕ M_3(C) on C^32:
+#   lambda in C acts as diag(lambda, conj(lambda)) in qR AND as lambda in m4_{0,0} (lepton slot!)
+#   q in H acts on qL; M_3 in M_3(C) acts on color slots (1, 2, 3) of m4!
+`smAlgBasis32 = { Unit`u ~>> List(ComplexMat) :
+  `z2 = czeros(2, 2); `z4 = czeros(4, 4);
+  # 1. C generators: (1, 0, E00) and (i -> diag(i, -i), 0, i*E00)
+  `c1 = smRep32(ceye(2), z2, cmatUnit4(0, 0, 1.0, 0.0));
+  `ci = smRep32(cdiag([0.0, 0.0], [1.0, 0.0 - 1.0]), z2, cmatUnit4(0, 0, 0.0, 1.0));
+  # 2. H_L generators (1, i, j, k on weak-left doublet)
+  `h1 = smRep32(z2, quatMat2(1.0, 0.0, 0.0, 0.0), z4);
+  `hi = smRep32(z2, quatMat2(0.0, 1.0, 0.0, 0.0), z4);
+  `hj = smRep32(z2, quatMat2(0.0, 0.0, 1.0, 0.0), z4);
+  `hk = smRep32(z2, quatMat2(0.0, 0.0, 0.0, 1.0), z4);
+  # 3. M_3(C) color generators (diagonal projectors + off-diagonal color mixing)
+  `m11 = smRep32(z2, z2, cmatUnit4(1, 1, 1.0, 0.0));
+  `m22 = smRep32(z2, z2, cmatUnit4(2, 2, 1.0, 0.0));
+  `m33 = smRep32(z2, z2, cmatUnit4(3, 3, 1.0, 0.0));
+  `m12 = smRep32(z2, z2, cmatAdd(cmatUnit4(1, 2, 1.0, 0.0), cmatUnit4(2, 1, 1.0, 0.0)));
+  `m13 = smRep32(z2, z2, cmatAdd(cmatUnit4(1, 3, 0.0, 1.0), cmatUnit4(3, 1, 0.0, 0.0 - 1.0)));
+  [c1, ci, h1, hi, hj, hk, m11, m22, m33, m12, m13]
+};
+
+# Extended Pati-Salam algebra A_PS = H_R ⊕ H_L ⊕ M_4(C) generator basis on C^32:
+# Adds SU(2)_R off-diagonal j_R, independent lepton/nu_R split, and leptoquark M_4(C) (0 <-> 1)!
+`psAlgBasis32 = { Unit`u ~>> List(ComplexMat) :
+  `z2 = czeros(2, 2); `z4 = czeros(4, 4);
+  `smB = smAlgBasis32(unit);
+  `hrJ = smRep32(quatMat2(0.0, 0.0, 1.0, 0.0), z2, z4);   # SU(2)_R mixing nu_R <-> e_R
+  `hrK = smRep32(quatMat2(0.0, 0.0, 0.0, 1.0), z2, z4);
+  `mLepIndep = smRep32(z2, z2, cmatUnit4(0, 0, 1.0, 0.0)); # independent lepton phase
+  `mLQ = smRep32(z2, z2, cmatAdd(cmatUnit4(0, 1, 1.0, 0.0), cmatUnit4(1, 0, 1.0, 0.0))); # leptoquark l <-> r
+  listConcat(smB, [hrJ, hrK, mLepIndep, mLQ])
+};
+
+# Construct the full 32D KO-dimension 6 Real Spectral Triple for SM (`isPatiSalam = false`)
+# or Pati-Salam (`isPatiSalam = true`)!
+`makeSM32Triple = { Float64`yNu * Float64`yE * Float64`yU * Float64`yD * Float64`mMaj * Bool`isPatiSalam ~>> SpectralTripleVal :
+  `d32 = smDirac32(yNu, yE, yU, yD, mMaj);
+  `j32 = smJMat32(unit);
+  `g32 = smGamma32(unit);
+  `basis = ({ : isPatiSalam = Bool.true; psAlgBasis32(unit) } ~ { : smAlgBasis32(unit) })(unit);
+  `nm = ({ : isPatiSalam = Bool.true; "PatiSalam_32D_KO6" } ~ { : "SM_32D_KO6" })(unit);
+  makeRealSpectralTriple(nm, d32, basis, j32, g32, Bool.true, 6)
+};
+
+# --- Unimodular U(1)_Y Hypercharge Derivation from NCG Adjoint Action u * J u J^{-1} ---
+# Computes the exact U(1)_Y eigenvalues on all 16 particle states of H_P by differentiating
+# Ad(u(theta)) = u(theta) * (J u(theta) J^{-1}) at theta = 0 for unimodular
+#   u(theta) = (e^{i theta}, I_2, diag(e^{i theta}, e^{-i theta / 3} I_3)) in U(A_SM)!
+# Returns the 16 hypercharges Y (physics convention Y = Q - T_3L, i.e., 1/2 * generator)
+# AND (trY2_16L, trQ2_16L, trT32_16L, sin2ThetaW) matching Hamilton's sm.wh & Baez's E_7!
+`smUnimodularHypercharges = { Unit`u ~>> (List(Float64) * Float64 * Float64 * Float64 * Float64) :
+  # Generator X_u = -i d/dtheta u(theta)|_0 on H_P and H_Pbar:
+  #   qR -> diag(+1, -1), qL -> 0, m4 -> diag(+1, -1/3, -1/3, -1/3)
+  `oneThird = floatDiv(1.0, 3.0);
+  `xMat = smRep32(
+    cdiagReal([1.0, 0.0 - 1.0]),
+    czeros(2, 2),
+    cdiagReal([1.0, 0.0 - oneThird, 0.0 - oneThird, 0.0 - oneThird])
+  );
+  # Adjoint generator on H_F: X_adj = X_u - J X_u J^{-1} (since J(i X)J^{-1} = -i J X J^{-1})
+  `j32 = smJMat32(unit);
+  `xAdj = cmatSub(xMat, realConjOp(j32, xMat));
+  # Extract the 16 particle hypercharges Y = (1/2) * (X_adj)_{k,k} for k = 0..15
+  `ys = local List(Float64) [];
+  `k = local Nat 0;
+  `kL = { :
+    ({ : k.get >= 16; unit } ~
+     { :
+       (`yr, `yi) = cmatGet(xAdj, k.get, k.get);
+       ys := listAppend(ys.get, 0.5 × yr);
+       k +:= 1; kL()
+     })(unit)
+  };
+  kL();
+  # Compute GUT invariants over 1 generation (note left-handed 16_L = 8 particles L + 8 anti-R):
+  # Since anti-R has Y(anti-R) = -Y(R), Tr_{16_L}[Y^2] = sum_{k=0}^{15} Y_k^2!
+  # T_3L is +1/2 on up_L (k=8..11), -1/2 on dn_L (k=12..15), 0 on R (k=0..7); Q = T_3L + Y!
+  `y2s = local List(Float64) [];
+  `q2s = local List(Float64) [];
+  `t32s = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= 16; unit } ~
+     { :
+       `yk = ys.get.at(i.get);
+       `t3 = ({ : i.get >= 8; i.get < 12; 0.5 } ~
+              { : i.get >= 12; 0.0 - 0.5 } ~
+              { : 0.0 })(unit);
+       `qk = t3 + yk;
+       y2s := listAppend(y2s.get, yk × yk);
+       q2s := listAppend(q2s.get, qk × qk);
+       t32s := listAppend(t32s.get, t3 × t3);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  `trY2 = f64Sum(y2s.get);
+  `trQ2 = f64Sum(q2s.get);
+  `trT32 = f64Sum(t32s.get);
+  (ys.get, trY2, trQ2, trT32, floatDiv(trT32, trQ2))
+};
+
+# --- Full 96-Dimensional 3-Generation Dirac Operator (Baez 3 x 32 = 96!) & Spectral Action ---
+# Takes 3-generation Yukawa diagonal vectors (yNu3, yE3, yU3, yD3), Cabibbo angle thetaC
+# (for CKM quark mixing between Gen 1 and Gen 2!), and 3-generation Majorana scales mMaj3.
+# Returns (dirac96 : ComplexMat, aCoeff : Float64, bCoeff : Float64, mH_tree_GeV : Float64)
+`smDirac96AndAction = { List(Float64)`yNu3 * List(Float64)`yE3 * List(Float64)`yU3 * List(Float64)`yD3 * Float64`thetaC * List(Float64)`mMaj3 ~>> (ComplexMat * Float64 * Float64 * Float64) :
+  # Build 3x3 Hermitian Yukawa matrices (CKM mixes down-type quarks in Gen 1-2!)
+  `cC = mathCos(thetaC); `sC = mathSin(thetaC);
+  `yNuMat = cdiagReal(yNu3);
+  `yEMat  = cdiagReal(yE3);
+  `yUMat  = cdiagReal(yU3);
+  `vCkm = cmat(
+    [[cC, sC, 0.0], [0.0 - sC, cC, 0.0], [0.0, 0.0, 1.0]],
+    [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+  );
+  `yDMat = cmatMul(vCkm, cdiagReal(yD3));
+  `mRMat = cdiagReal(mMaj3);
+
+  # Spectral action Yukawa invariants (Chamseddine-Connes 2007, Ch. 16.8):
+  #   a = Tr(Y_nu^* Y_nu + Y_e^* Y_e + 3 Y_u^* Y_u + 3 Y_d^* Y_d)
+  #   b = Tr((Y_nu^* Y_nu)^2 + (Y_e^* Y_e)^2 + 3 (Y_u^* Y_u)^2 + 3 (Y_d^* Y_d)^2)
+  `sNu = cmatMul(cmatDag(yNuMat), yNuMat);
+  `sE  = cmatMul(cmatDag(yEMat),  yEMat);
+  `sU  = cmatMul(cmatDag(yUMat),  yUMat);
+  `sD  = cmatMul(cmatDag(yDMat),  yDMat);
+  `aCoeff = cmatTraceReal(sNu) + cmatTraceReal(sE) + 3.0 × cmatTraceReal(sU) + 3.0 × cmatTraceReal(sD);
+  `bCoeff = cmatTraceReal(cmatMul(sNu, sNu)) + cmatTraceReal(cmatMul(sE, sE))
+          + 3.0 × cmatTraceReal(cmatMul(sU, sU)) + 3.0 × cmatTraceReal(cmatMul(sD, sD));
+  # Tree-level spectral action Higgs mass at unification: m_H^2 = 8 * (b / a^2) * m_W^2 / (g2^2 / ...)
+  # In the top-dominated Chamseddine-Connes relation (g_2^2 = g_3^2 = 5/3 g_1^2, lambda_H = (b/a^2) * g_2^2 * 4/3):
+  #   m_H(tree) = sqrt(8 * b / (3 * a)) * (v / sqrt(2))  with m_W = 80.38 GeV, g_2 ~ 0.653 => v = 246.22 GeV
+  #   Specifically, Chamseddine-Connes eq. gives m_H = sqrt(2 * lambda_H) * v with lambda_H = (b / a^2) * (g_2^2 / 2) * ...
+  #   Wait: exact tree-level ratio at GUT scale is m_H^2 / m_t^2 = 8/3 * (b / (a * y_t^2)) => for pure top (a=3 y_t^2, b=3 y_t^4):
+  #   m_H = sqrt(8/3) * m_t * (g_2 / y_t)? No! In CCM 2007: lambda_0 = (pi^2 / (2 f_0)) * (b / a^2),
+  #   and gauge kinetic normalization gives g_2^2 = pi^2 / (2 f_0 * 2) => 4 g_2^2 = pi^2 / f_0,
+  #   so lambda_0 = 2 * g_2^2 * (b / a^2) => m_H^2 = 2 * lambda_0 * v^2 = 4 * g_2^2 * (b / a^2) * v^2 = 16 * m_W^2 * (b / a^2)!
+  #   Check pure top (a = 3 y_t^2, b = 3 y_t^4): b / a^2 = 1/3 => m_H = 4 * m_W / sqrt(3) ~ 185.6 GeV (runs down via RG to ~170 GeV)!
+  `mW = 80.379;
+  `mHTree = 4.0 × mW × mathSqrt(floatDiv(bCoeff, aCoeff × aCoeff));
+
+  # Assemble full 96x96 Dirac operator D_F^(3) = sum over blocks in H_P^(3) ⊕ H_Pbar^(3) (48 ⊕ 48):
+  # Weak-color-gen ordering: (weak 4) ⊗ (color 4) ⊗ (gen 3) = 48 states for particles, 48 for antiparticles!
+  `pLep = cdiagReal([1.0, 0.0, 0.0, 0.0]);
+  `pQrk = cdiagReal([0.0, 1.0, 1.0, 1.0]);
+  `e02 = cmatUnit4(0, 2, 1.0, 0.0); `e20 = cmatUnit4(2, 0, 1.0, 0.0);
+  `e13 = cmatUnit4(1, 3, 1.0, 0.0); `e31 = cmatUnit4(3, 1, 1.0, 0.0);
+  `dP48 = cmatAdd(
+    cmatAdd(
+      cmatAdd(cmatKron(cmatKron(e02, pLep), cmatDag(yNuMat)), cmatKron(cmatKron(e20, pLep), yNuMat)),
+      cmatAdd(cmatKron(cmatKron(e13, pLep), cmatDag(yEMat)),  cmatKron(cmatKron(e31, pLep), yEMat))
+    ),
+    cmatAdd(
+      cmatAdd(cmatKron(cmatKron(e02, pQrk), cmatDag(yUMat)),  cmatKron(cmatKron(e20, pQrk), yUMat)),
+      cmatAdd(cmatKron(cmatKron(e13, pQrk), cmatDag(yDMat)),  cmatKron(cmatKron(e31, pQrk), yDMat))
+    )
+  );
+  `dBase96 = cmatDirectSum(dP48, cmatConj(dP48));
+  # Insert 3x3 Majorana block M_R coupling nu_R (weak=0, color=0, gen=g -> index g) <-> anti-nu_R (48 + g)
+  `re96 = local(Any, dBase96.re);
+  `g = local Nat 0;
+  `gL = { :
+    ({ : g.get >= 3; unit } ~
+     { :
+       `mVal = mMaj3.at(g.get);
+       re96 := f64Set(re96.get, g.get × 96 + (48 + g.get), mVal);
+       re96 := f64Set(re96.get, (48 + g.get) × 96 + g.get, mVal);
+       g +:= 1; gL()
+     })(unit)
+  };
+  gL();
+  `d96 = @<ComplexMat : rows = 96; cols = 96; re = re96.get; im = dBase96.im;>;
+  (d96, aCoeff, bCoeff, mHTree)
+};
+
+# --- 256-Bit Arbitrary-Precision Type-I Seesaw Neutrino Spectrum (bfEigSym) ---
+# Diagonalizes the 6x6 symmetric Dirac-Majorana seesaw matrix:
+#   M_seesaw = [[0, m_D], [m_D^T, M_R]]
+# in `prec`-bit BigFloat (e.g. 256 bits ~ 77 decimal digits!), accurately resolving
+# sub-eV light neutrino masses m_nu ~ (m_D)^2 / M_R ~ 10^{-11} GeV alongside heavy
+# M_R ~ 10^{14} GeV (a 25-order-of-magnitude hierarchy that destroys Float64!).
+# Returns (absLight3 : List(BigFloat), absHeavy3 : List(BigFloat), detCheckErr : BigFloat)
+`bfSeesawSpectrum = { List(List(Any))`mDRows * List(List(Any))`mRRows * Nat`prec ~>> (List(Any) * List(Any) * Any) :
+  `zero = bfZero(prec);
+  # Assemble 6x6 symmetric matrix [[0, mD], [mD^T, mR]]
+  `rows6 = local List(List(Any)) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= 6; unit } ~
+     { :
+       `row = local List(Any) [];
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= 6; unit } ~
+          { :
+            `v = ({ : i.get < 3; j.get < 3; zero } ~
+                  { : i.get < 3; j.get >= 3; bf(mDRows.at(i.get).at(j.get - 3), prec) } ~
+                  { : i.get >= 3; j.get < 3; bf(mDRows.at(j.get).at(i.get - 3), prec) } ~
+                  { : bf(mRRows.at(i.get - 3).at(j.get - 3), prec) })(unit);
+            row := listAppend(row.get, v);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       rows6 := listAppend(rows6.get, row.get);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  (`evals, `evecs) = bfEigSym(rows6.get, prec);
+  # Sort absolute values ascending: first 3 are light neutrinos, last 3 are heavy Majorana!
+  `absVals = local List(Any) [];
+  for `ev in evals do absVals := listAppend(absVals.get, bfAbs(ev)) od;
+  # Insertion sort ascending on 6 BigFloats
+  `sorted = local(List(Any), absVals.get);
+  `a = local Nat 0;
+  `sL1 = { :
+    ({ : a.get >= 6; unit } ~
+     { :
+       `mi = local(Nat, a.get);
+       `b = local(Nat, a.get + 1);
+       `sL2 = { :
+         ({ : b.get >= 6; unit } ~
+          { :
+            ({ : bfLt(sorted.get.at(b.get), sorted.get.at(mi.get)) = Bool.true; mi := b.get } ~ { : unit })(unit);
+            b +:= 1; sL2()
+          })(unit)
+       };
+       sL2();
+       ({ : mi.get ≠ a.get;
+          `tmp = sorted.get.at(a.get);
+          sorted := listSetAt(sorted.get, a.get, sorted.get.at(mi.get));
+          sorted := listSetAt(sorted.get, mi.get, tmp)
+        } ~ { : unit })(unit);
+       a +:= 1; sL1()
+     })(unit)
+  };
+  sL1();
+  `light3 = [sorted.get.at(0), sorted.get.at(1), sorted.get.at(2)];
+  `heavy3 = [sorted.get.at(3), sorted.get.at(4), sorted.get.at(5)];
+  # Exact determinant identity: |prod_{k=0}^5 eval_k| == |det(m_D)|^2!
+  `prodEig = bfMul(bfMul(bfMul(sorted.get.at(0), sorted.get.at(1)), bfMul(sorted.get.at(2), sorted.get.at(3))), bfMul(sorted.get.at(4), sorted.get.at(5)));
+  # 3x3 determinant of m_D in BigFloat
+  `d00 = bf(mDRows.at(0).at(0), prec); `d01 = bf(mDRows.at(0).at(1), prec); `d02 = bf(mDRows.at(0).at(2), prec);
+  `d10 = bf(mDRows.at(1).at(0), prec); `d11 = bf(mDRows.at(1).at(1), prec); `d12 = bf(mDRows.at(1).at(2), prec);
+  `d20 = bf(mDRows.at(2).at(0), prec); `d21 = bf(mDRows.at(2).at(1), prec); `d22 = bf(mDRows.at(2).at(2), prec);
+  `detMD = bfAdd(
+    bfSub(
+      bfMul(d00, bfSub(bfMul(d11, d22), bfMul(d12, d21))),
+      bfMul(d01, bfSub(bfMul(d10, d22), bfMul(d12, d20)))
+    ),
+    bfMul(d02, bfSub(bfMul(d10, d21), bfMul(d11, d20)))
+  );
+  `detMD2 = bfMul(detMD, detMD);
+  `relErr = bfDiv(bfAbs(bfSub(prodEig, detMD2)), detMD2);
+  (light3, heavy3, relErr)
+};
+
+# --- Chamseddine-Connes-Mukhanov Higher Heisenberg Clifford Punctuation (Ch. 16.10) ---
+# Constructs the 5 Hermitian Euclidean Clifford generators Gamma_{1..5, +} of Cl(5,0) -> M_2(H)
+# ({G_A, G_B} = +2 delta_{AB}) and 5 anti-Hermitian generators Gamma_{1..5, -} = i*G_A of Cl(0,5) -> M_4(C)
+# ({G_A-, G_B-} = -2 delta_{AB}), builds Y = Y_+ ⊕ Y_- on H(+) ⊕ H(-) = C^4 ⊕ C^4 = C^8
+# for unit vectors n_+, n_- in S^4, with J = sigma_x ⊗ I_4 * conj, and verifies:
+#   Y^4 = I,  Y^* Y = I,  J Y^2 = -Y^2 J,  [Y, J Y J^{-1}] = 0,  Z = 2 E J E J^{-1} - I => Z^2 = I!
+`verifyHigherHeisenberg4D = { List(Float64)`nPlus * List(Float64)`nMinus * Float64`tol ~>> (Bool * Float64 * Float64 * Float64 * Float64) :
+  nPlus.length = 5; nMinus.length = 5;
+  # Standard 4x4 Euclidean Dirac gamma matrices generating Cl(5,0) (all Hermitian, square to +I):
+  `g1 = cmatKron(pauliX, pauliI);
+  `g2 = cmatKron(pauliY, pauliI);
+  `g3 = cmatKron(pauliZ, pauliX);
+  `g4 = cmatKron(pauliZ, pauliY);
+  `g5 = cmatKron(pauliZ, pauliZ);
+  `gs = [g1, g2, g3, g4, g5];
+  # Normalize nPlus and nMinus onto S^4
+  `npNorm = f64Norm(listToF64Arr(nPlus));
+  `nmNorm = f64Norm(listToF64Arr(nMinus));
+  `yPlus = local(ComplexMat, czeros(4, 4));
+  `yMinus = local(ComplexMat, czeros(4, 4));
+  `k = local Nat 0;
+  `kL = { :
+    ({ : k.get >= 5; unit } ~
+     { :
+       `cp = floatDiv(nPlus.at(k.get), npNorm);
+       `cm = floatDiv(nMinus.at(k.get), nmNorm);
+       yPlus := cmatAdd(yPlus.get, cmatScaleReal(gs.at(k.get), cp));
+       # Gamma_{A,-} = i * Gamma_{A,+} => anti-Hermitian, squares to -I!
+       yMinus := cmatAdd(yMinus.get, cmatScale(gs.at(k.get), 0.0, cm));
+       k +:= 1; kL()
+     })(unit)
+  };
+  kL();
+  # Embed on H = H(+) ⊕ H(-) = (C^4 ⊗ C^4) ⊕ (C^4 ⊗ C^4) = C^32 so Y and J Y J^{-1} act on disjoint factors!
+  # Specifically on H(+) = C^4_L ⊗ C^4_R: Y_+ acts on left factor; on H(-) = C^4_L ⊗ C^4_R: Y_- acts on right factor!
+  # Then J = sigma_x ⊗ I_16 swaps H(+) <-> H(-), so J Y J^{-1} acts on the OPPOSITE tensor factor -> [Y, J Y J^{-1}] = 0!
+  `yOp = cmatDirectSum(cmatKron(yPlus.get, ceye(4)), cmatKron(ceye(4), yMinus.get));
+  `jM = cmatKron(pauliX, ceye(16));
+  `y2 = cmatMul(yOp, yOp);
+  `y4 = cmatMul(y2, y2);
+  `eY4 = cmatFrobNorm(cmatSub(y4, ceye(32)));
+  `eYUnit = cmatFrobNorm(cmatSub(cmatMul(cmatDag(yOp), yOp), ceye(32)));
+  `jY2j = realConjOp(jM, y2);
+  `eJY2 = cmatFrobNorm(cmatAdd(jY2j, y2));
+  `jYj = realConjOp(jM, yOp);
+  `eComm = cmatFrobNorm(cmatComm(yOp, jYj));
+  # Spectral projection E = E_+ ⊕ E_- = 1/2 (1 + Y_+) ⊕ 1/2 (1 - i Y_-) and two-sided Z = 2 E J E J^{-1} - I
+  `ePlus  = cmatScaleReal(cmatAdd(ceye(4), yPlus.get), 0.5);
+  `eMinus = cmatScaleReal(cmatSub(ceye(4), cmatScale(yMinus.get, 0.0, 1.0)), 0.5);
+  `eProj  = cmatDirectSum(cmatKron(ePlus, ceye(4)), cmatKron(ceye(4), eMinus));
+  `jEj    = realConjOp(jM, eProj);
+  `zOp    = cmatSub(cmatScaleReal(cmatMul(eProj, jEj), 2.0), ceye(32));
+  `eZ2    = cmatFrobNorm(cmatSub(cmatMul(zOp, zOp), ceye(32)));
+  `ok = listAllTrue([eY4 <=? tol, eYUnit <=? tol, eJY2 <=? tol, eComm <=? tol, eZ2 <=? tol]);
+  (ok, eY4, eJY2, eComm, eZ2)
+};
+
+# --- 1-Loop Standard Model RG Flow from Spectral Action Unification (Ch. 16.9) ---
+# Integrates (g1, g2, g3, y_t, lambda_H) from t_GUT = ln(10^17 / m_Z) down to t = 0 (m_Z = 91.19 GeV)
+# using rk4Solve:
+#   - Without Pati-Salam singlet sigma (singletShift = 0.0): yields historical CCM ~170 GeV Higgs mass
+#   - With Pati-Salam singlet sigma threshold shift (lambda_eff = lambda - lambda_{H,sigma}^2 / lambda_sigma):
+#     shifts Higgs mass down onto the observed 125.1 GeV value!
+# Returns (mH_ew_GeV, lambda_ew, g2_gut, trajPoints : List([t, mH]))
+`smSpectralActionRG = { Float64`bOverA2 * Float64`singletShift ~>> (Float64 * Float64 * Float64 * List(Any)) :
+  `tGut = mathLog(floatDiv(100000000000000000.0, 91.1876));
+  `inv16Pi2 = floatDiv(1.0, 16.0 × 3.14159265358979323846 × 3.14159265358979323846);
+  # Step 1: Run (g1, g2, g3, y_t) UP from m_Z (t=0) to Lambda_GUT (t=tGut) using MS-bar y_t(m_Z)=0.936
+  `rhsUp = { Float64`t * TensorVal`y ~>> TensorVal :
+    `g1 = f64Get(y.data, 0); `g2 = f64Get(y.data, 1);
+    `g3 = f64Get(y.data, 2); `yt = f64Get(y.data, 3);
+    `dg1 = inv16Pi2 × 4.1 × g1 × g1 × g1;
+    `dg2 = inv16Pi2 × (0.0 - floatDiv(19.0, 6.0)) × g2 × g2 × g2;
+    `dg3 = inv16Pi2 × (0.0 - 7.0) × g3 × g3 × g3;
+    `dyt = inv16Pi2 × yt × (4.5 × yt × yt - 8.0 × g3 × g3 - 2.25 × g2 × g2 - 0.85 × g1 × g1);
+    vec([dg1, dg2, dg3, dyt])
+  };
+  `upTraj = rk4Solve(rhsUp, vec([0.4614, 0.6518, 1.218, 0.936]), 0.0, tGut, 120);
+  (`tTop, `yGut) = upTraj.at(upTraj.length - 1);
+  `g1Gut = f64Get(yGut.data, 0);
+  `g2Gut = f64Get(yGut.data, 1);
+  `g3Gut = f64Get(yGut.data, 2);
+  `ytGut = f64Get(yGut.data, 3);
+  # Exact Chamseddine-Connes-Marcolli boundary condition at Lambda_GUT: lambda(Lambda) = 2 * g_2^2 * (b / a^2)
+  `lamGut = 2.0 × g2Gut × g2Gut × bOverA2;
+  # Step 2: Run full 5-coupling system (g1, g2, g3, y_t, lambda) DOWN from tGut to t=0!
+  `rhsFull = { Float64`t * TensorVal`y ~>> TensorVal :
+    `g1 = f64Get(y.data, 0); `g2 = f64Get(y.data, 1);
+    `g3 = f64Get(y.data, 2); `yt = f64Get(y.data, 3);
+    `lm = f64Get(y.data, 4);
+    `dg1 = inv16Pi2 × 4.1 × g1 × g1 × g1;
+    `dg2 = inv16Pi2 × (0.0 - floatDiv(19.0, 6.0)) × g2 × g2 × g2;
+    `dg3 = inv16Pi2 × (0.0 - 7.0) × g3 × g3 × g3;
+    `dyt = inv16Pi2 × yt × (4.5 × yt × yt - 8.0 × g3 × g3 - 2.25 × g2 × g2 - 0.85 × g1 × g1);
+    `g12 = g1 × g1; `g22 = g2 × g2; `yt2 = yt × yt;
+    `dlm = inv16Pi2 × (
+      24.0 × lm × lm + 12.0 × lm × yt2 - 6.0 × yt2 × yt2
+      - lm × (9.0 × g22 + 1.8 × g12)
+      + 1.125 × g22 × g22 + 0.45 × g12 × g22 + 0.135 × g12 × g12
+    );
+    vec([dg1, dg2, dg3, dyt, dlm])
+  };
+  # Run down to intermediate seesaw/singlet scale tS = ln(10^12 / m_Z) ~ 23.1, apply singlet threshold shift, then down to t = 0!
+  `tSig = mathLog(floatDiv(1000000000000.0, 91.1876));
+  `down1 = rk4Solve(rhsFull, vec([g1Gut, g2Gut, g3Gut, ytGut, lamGut]), tGut, tSig, 50);
+  (`tM, `yMid) = down1.at(down1.length - 1);
+  `yMidShifted = vec([
+    f64Get(yMid.data, 0), f64Get(yMid.data, 1), f64Get(yMid.data, 2),
+    f64Get(yMid.data, 3), f64Get(yMid.data, 4) - singletShift
+  ]);
+  `down2 = rk4Solve(rhsFull, yMidShifted, tSig, 0.0, 90);
+  (`t0, `yEW) = down2.at(down2.length - 1);
+  `lamEW = f64Get(yEW.data, 4);
+  `vEW = 246.22;
+  `mHEW = ({ : lamEW > 0.0; mathSqrt(2.0 × lamEW) × vEW } ~ { : 0.0 })(unit);
+  # Collect (log10(mu/GeV), mH_eff) trajectory points for plotting
+  `pts = local List(Any) [];
+  `log10mZ = floatDiv(mathLog(91.1876), mathLog(10.0));
+  `invLn10 = floatDiv(1.0, mathLog(10.0));
+  for `st in down1 do
+    (`ts, `ys) = st;
+    `lm = f64Get(ys.data, 4);
+    `mh = ({ : lm > 0.0; mathSqrt(2.0 × lm) × vEW } ~ { : 0.0 })(unit);
+    pts := listAppend(pts.get, [log10mZ + ts × invLn10, mh])
+  od;
+  for `st in down2 do
+    (`ts, `ys) = st;
+    `lm = f64Get(ys.data, 4);
+    `mh = ({ : lm > 0.0; mathSqrt(2.0 × lm) × vEW } ~ { : 0.0 })(unit);
+    pts := listAppend(pts.get, [log10mZ + ts × invLn10, mh])
+  od;
+  (mHEW, lamEW, g2Gut, pts.get)
+};
+
+%^export all

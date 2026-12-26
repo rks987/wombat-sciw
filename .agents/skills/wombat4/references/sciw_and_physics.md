@@ -52,7 +52,17 @@ with single-rounding repeating chains while preserving Wombat4's core type syste
 - Optimization: `bisectRoot`, `brentRoot`, `newtonRoot1D`, `newtonSystem`, `bfgsMinimize`, `lbfgsMinimize`, `nelderMeadMinimize`, `levenbergMarquardt`.
 - Stats & HMC: `rngNext`, `rngNormal`, `rngUniformVec`, `rngNormalVec`, `statMean`, `statVar`, `statStd`, `statCov`, `statCorr`, `statErf`, `logGamma`, `normalPdf`, `normalCdf`, `gammaLogPdf`, `olsFit`, `mhSample`, `hmcSample`.
 
-## 7. Exact Physics Algebras & Literate Wombat4 (`--literate`)
+## 7. Spectral Frontiers: Complex LA, `BigFloat`, NCG, Quantum, Tropical, Cohomology & Zeta
+
+- Complex/Hermitian LA (`complex_la.wh`): `cmat`, `ceye`, `cdiag`, `ctoeplitz`, `eigHerm`, `svdComplex`, `cmatOpNorm`, `cmatFuncHerm`, `cmatExpIHerm`, `cmatPowIHerm`, `cmatKron`, `cmatPartialTraceA`/`B`, `†` (`cmatDag`).
+- Arbitrary-precision `BigFloat` (`bigfloat.wh`): `bf`, `bf256`, `bf512`, `bfPi`, `bfToStr`, `bfGaussLegendre`, `bfEigSym`, `bfLinSolve` (polymorphic `+ - * / ^ exp log sin cos sqrt abs`).
+- Spectral Geometry & NCG (`spectral.wh`, `spec/ncg.wh`): `twoPointTriple`, `koDim6FermionTriple`, `verifySpectralTriple`, `innerFluctuationReal`, `connesDistanceSpan`, `circleTruncatedDistance`, `entropicSpectralAction`, `podlesSphereSpectrum`, `ncTorusClockShift`, `harperOperator`, `ncTorusMode`/`Mul`/`Deriv`/`Cyclic2Cocycle`.
+- Quantum & Modular Flow (`quantum.wh`): `bellDensity`, `chshExpectation`, `schmidtDecompose`, `vonNeumannEntropy`, `quantumRelativeEntropy`, `quantumMutualInfo`, `gibbsState`, `gibbsThermo`, `modularFlow`, `connesCocycle`.
+- Tropical Semifield (`tropical.wh`, `spec/semiring.wh`): `trop`, `maslovAdd`, `logMaslovAdd`, `tropMatMul`, `tropBidet`, `tropCharPoly`, `tropEvalMatPoly`, `legendreTransform`.
+- Cohomology & Zeta (`cohomology.wh`, `zeta.wh`): `hochschildB1`/`B2`, `chernConnesPair0Exact`, `quantizedDiff`, `fredholmCocycle1`/`2`, `dixmierTracePartial`, `connesWilsonPi`, `riemannPiExplicit`, `prolateEvenSystem`, `bfProlateFuchsLadder`, `bfWeilEvenSpectrum`, `weilGroundMellin`.
+- Unified SM/Pati–Salam Spectral Synthesis (`sm_spectral.wh`): `makeSM32Triple`, `smUnimodularHypercharges`, `smDirac96AndAction`, `smSpectralActionRG`, `bfSeesawSpectrum`, `verifyHigherHeisenberg4D`.
+
+## 8. Exact Physics Algebras & Literate Wombat4 (`--literate`)
 
 - `wlib/spec/{lie,sm,symbolic,octonion,e7}.wh`: `Cl11_1`, `wittPair`, `spinorBasis`, `BosonicString`, `Virasoro`, `STAC`, `octG2Derivations`, `octSU3Derivations`, `e7Roots`, `e7Branch3Gen`.
 - Literate directives (`#%`): `@title`, `@author`, `@date`, `@hide`/`@show`, `@eval <tex> = <var>`, `@verify <tex> : <bool>`, `@table H1 | H2 : <list>`, `@figure <caption_tex> : <plotVar>`, inline `@{var}`.

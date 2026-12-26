@@ -132,6 +132,22 @@ else
   fail "build sciw_phase5_verify.w" "$out"
 fi
 
+if out="$("$BIN" -I "$SCIW_WLIB" check "$CORE_WLIB" examples/sciw_phase6_verify.w 2>&1)"; then
+  assert_contains "check examples/sciw_phase6_verify.w" "$out" "check OK"
+else
+  fail "check examples/sciw_phase6_verify.w" "$out"
+fi
+
+if out="$("$BIN" -I "$SCIW_WLIB" build-c "$CORE_WLIB" "$CORE_RT" examples/sciw_phase6_verify.w "$TMPD/sciw_phase6" 2>&1)"; then
+  if p6_out="$("$TMPD/sciw_phase6" 2>&1)"; then
+    assert_contains "sciw_phase6_verify.w passes all 7 Phase 6 pillars" "$p6_out" "PHASE_6_ALL_7_PILLARS_PASSED"
+  else
+    fail "run sciw_phase6_verify.w" "$p6_out"
+  fi
+else
+  fail "build sciw_phase6_verify.w" "$out"
+fi
+
 if out="$("$BIN" -I "$SCIW_WLIB" verify-laws "$CORE_WLIB" tests/laws 2>&1)"; then
   assert_contains "verify-laws tests/laws (0 holes + Mini-TLC)" "$out" "[laws] OK"
 else
@@ -141,8 +157,8 @@ fi
 if [ "${WOMBAT_TEST_QUICK:-0}" = "1" ]; then
   echo "=== 2. Literate Physics PDFs (skipped via WOMBAT_TEST_QUICK=1) ==="
 else
-  MAX_JOBS="${WOMBAT_JOBS:-3}"
-  echo "=== 2. Live-Verified Literate Physics PDFs (10 papers, max $MAX_JOBS concurrent) ==="
+  MAX_JOBS="${WOMBAT_JOBS:-2}"
+  echo "=== 2. Live-Verified Literate Physics PDFs (13 papers, max $MAX_JOBS concurrent) ==="
   PAPERS=(
     examples/clifford11_1_witt_demo.w
     examples/clifford11_1_geometry.w
@@ -154,14 +170,23 @@ else
     examples/dec_maxwell_navier_stokes.w
     examples/reed_dga_plots.w
     examples/spectral_optim_hmc.w
+    examples/ncg_spectral_shapes.w
+    examples/prolate_weil_zeta.w
+    examples/connes_hamilton_baez_lasenby.w
   )
   PIDS=()
   for idx in "${!PAPERS[@]}"; do
-    # Bounded worker pool so concurrent gcc -O2 builds never OOM the host
-    while [ "$(jobs -rp | wc -l)" -ge "$MAX_JOBS" ]; do
-      sleep 0.5
-    done
     p="${PAPERS[$idx]}"
+    # Run the heavy 17-figure reed_dga_plots.w solo to avoid peak RSS overlap with gcc -O2
+    if [ "$p" = "examples/reed_dga_plots.w" ]; then
+      for pid in "${PIDS[@]}"; do wait "$pid" || true; done
+      PIDS=()
+    else
+      # Bounded worker pool so concurrent gcc -O2 builds never OOM the host
+      while [ "$(jobs -rp | wc -l)" -ge "$MAX_JOBS" ]; do
+        sleep 0.5
+      done
+    fi
     base="$(basename "$p" .w)"
     if [ "${WOMBAT_WRITE_PDFS:-0}" = "1" ]; then
       out_pdf="$ROOT/examples/${base}.pdf"
@@ -176,6 +201,10 @@ else
       fi
     ) &
     PIDS+=("$!")
+    if [ "$p" = "examples/reed_dga_plots.w" ]; then
+      for pid in "${PIDS[@]}"; do wait "$pid" || true; done
+      PIDS=()
+    fi
   done
   for pid in "${PIDS[@]}"; do
     wait "$pid" || true

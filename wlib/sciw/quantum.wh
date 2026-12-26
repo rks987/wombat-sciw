@@ -1,0 +1,231 @@
+# wlib/sciw/quantum.wh -- Quantum States, Entanglement, Von Neumann & Relative Entropy,
+#                         Gibbs/KMS States, Tomita-Takesaki Modular Flow & Connes Cocycle
+#
+# Implements Connes & Khalkhali, "Spectral Frontiers" (Ch. 11.9 & Ch. 12.5-12.7).
+
+%^package wombat.sciw.quantum
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.linalg
+%^import wombat.sciw.complex_la
+
+# --- Pauli Matrices & Standard States ---
+
+`pauliI = ceye(2);
+`pauliX = cmat([[0.0, 1.0], [1.0, 0.0]], [[0.0, 0.0], [0.0, 0.0]]);
+`pauliY = cmat([[0.0, 0.0], [0.0, 0.0]], [[0.0, 0.0 - 1.0], [1.0, 0.0]]);
+`pauliZ = cmat([[1.0, 0.0], [0.0, 0.0 - 1.0]], [[0.0, 0.0], [0.0, 0.0]]);
+
+# Pure state density matrix |psi><psi| (auto-normalizes psi)
+`ketToDensity = { List(Any)`psiRe * List(Any)`psiIm ~>> ComplexMat :
+  `n = psiRe.length;
+  psiIm.length = n;
+  `norm2 = local Float64 0.0;
+  `i = local Nat 0;
+  `nL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `r = asFloatVal(psiRe.at(i.get)); `im = asFloatVal(psiIm.at(i.get));
+       norm2 := norm2.get + r × r + im × im;
+       i +:= 1; nL()
+     })(unit)
+  };
+  nL();
+  `invN = floatDiv(1.0, mathSqrt(norm2.get));
+  `rs = local List(Float64) [];
+  `is = local List(Float64) [];
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get >= n; unit } ~
+     { :
+       `ar = asFloatVal(psiRe.at(r.get)) × invN;
+       `ai = asFloatVal(psiIm.at(r.get)) × invN;
+       `c = local Nat 0;
+       `cL = { :
+         ({ : c.get >= n; unit } ~
+          { :
+            `br = asFloatVal(psiRe.at(c.get)) × invN;
+            `bi = asFloatVal(psiIm.at(c.get)) × invN;
+            # (ar + i ai) * (br - i bi)
+            rs := listAppend(rs.get, ar × br + ai × bi);
+            is := listAppend(is.get, ai × br - ar × bi);
+            c +:= 1; cL()
+          })(unit)
+       };
+       cL();
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  @<ComplexMat : rows = n; cols = n; re = f64FromList(rs.get); im = f64FromList(is.get);>
+};
+
+# Four maximally entangled 2-qubit Bell states:
+#   "phi+" = (|00>+|11>)/sqrt(2), "phi-" = (|00>-|11>)/sqrt(2),
+#   "psi+" = (|01>+|10>)/sqrt(2), "psi-" = (|01>-|10>)/sqrt(2)
+`bellDensity = { String`kind ~>> ComplexMat :
+  `s = floatDiv(1.0, mathSqrt(2.0));
+  `z = [0.0, 0.0, 0.0, 0.0];
+  ({ : kind = "phi+"; ketToDensity([s, 0.0, 0.0, s], z) } ~
+   { : kind = "phi-"; ketToDensity([s, 0.0, 0.0, 0.0 - s], z) } ~
+   { : kind = "psi+"; ketToDensity([0.0, s, s, 0.0], z) } ~
+   { : kind = "psi-"; ketToDensity([0.0, s, 0.0 - s, 0.0], z) } ~
+   { : @⊥ })(unit)
+};
+
+# --- Density Matrix Predicates & Entropies (Ch. 12.6-12.7) ---
+
+`isDensityMatrix = { ComplexMat`rho * Float64`tol ~>> Bool :
+  ({ : cmatIsHermitian(rho, tol) = Bool.false; Bool.false } ~
+   { :
+     (`tr, `ti) = cmatTrace(rho);
+     ({ : mathAbs(tr - 1.0) > tol; Bool.false } ~
+      { : mathAbs(ti) > tol; Bool.false } ~
+      { :
+        (`vals, `u) = eigHerm(rho);
+        `ok = local(Bool, Bool.true);
+        for `lam in vals.data do
+          ({ : lam < 0.0 - tol; ok := Bool.false } ~ { : unit })(unit)
+        od;
+        ok.get
+      })(unit)
+   })(unit)
+};
+
+# Von Neumann entropy S(rho) = -Tr(rho * ln(rho)) in nats
+`vonNeumannEntropy = { ComplexMat`rho ~>> Float64 :
+  (`vals, `u) = eigHerm(rho);
+  `terms = local List(Float64) [];
+  for `lam in vals.data do
+    ({ : lam > 0.000000000000001;
+       terms := listAppend(terms.get, 0.0 - lam × mathLog(lam))
+     } ~ { : unit })(unit)
+  od;
+  f64Sum(terms.get)
+};
+
+# Von Neumann entropy in bits: S_2(rho) = S(rho) / ln(2)
+`vonNeumannEntropyBits = { ComplexMat`rho ~>> Float64 :
+  floatDiv(vonNeumannEntropy(rho), mathLog(2.0))
+};
+
+# Quantum relative entropy S(rho || sigma) = Tr(rho * (ln rho - ln sigma)) >= 0 (Klein's inequality)
+# Computed in eigenbases of rho and sigma for exact handling of zero eigenvalues of rho!
+`quantumRelativeEntropy = { ComplexMat`rho * ComplexMat`sigma ~>> Float64 :
+  rho.rows = sigma.rows;
+  (`lams, `u) = eigHerm(rho);
+  (`mus, `v) = eigHerm(sigma);
+  `n = rho.rows;
+  # Overlap matrix W = U^* * V so |W_{ij}|^2 = |<u_i | v_j>|^2
+  `w = cmatMul(cmatDag(u), v);
+  `terms = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `lam = f64Get(lams.data, i.get);
+       ({ : lam > 0.000000000000001;
+          `logLam = mathLog(lam);
+          `j = local Nat 0;
+          `jL = { :
+            ({ : j.get >= n; unit } ~
+             { :
+               (`wr, `wi) = cmatGet(w, i.get, j.get);
+               `pij = wr × wr + wi × wi;
+               ({ : pij > 0.000000000000001;
+                  `mu = f64Get(mus.data, j.get);
+                  mu > 0.0;
+                  terms := listAppend(terms.get, lam × pij × (logLam - mathLog(mu)))
+                } ~ { : unit })(unit);
+               j +:= 1; jL()
+             })(unit)
+          };
+          jL()
+        } ~ { : unit })(unit);
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  f64Sum(terms.get)
+};
+
+# Quantum mutual information I(A:B) = S(rho_A) + S(rho_B) - S(rho_AB)
+`quantumMutualInfo = { ComplexMat`rhoAB * Nat`dimA * Nat`dimB ~>> Float64 :
+  `rhoA = cmatPartialTraceB(rhoAB, dimA, dimB);
+  `rhoB = cmatPartialTraceA(rhoAB, dimA, dimB);
+  vonNeumannEntropy(rhoA) + vonNeumannEntropy(rhoB) - vonNeumannEntropy(rhoAB)
+};
+
+# Schmidt decomposition of a bipartite pure state |psi> in C^{dimA} ⊗ C^{dimB}
+`schmidtDecompose = { List(Any)`psiRe * List(Any)`psiIm * Nat`dimA * Nat`dimB ~>> (ComplexMat * TensorVal * ComplexMat) :
+  psiRe.length = dimA × dimB;
+  psiIm.length = dimA × dimB;
+  `cMat = @<ComplexMat : rows = dimA; cols = dimB; re = listToF64Arr(psiRe); im = listToF64Arr(psiIm);>;
+  svdComplex(cMat)
+};
+
+# Bell-CHSH correlator Tr(rho * B_CHSH); classical <= 2, Tsirelson quantum max = 2*sqrt(2)
+`chshExpectation = { ComplexMat`rho ~>> Float64 :
+  `invS2 = floatDiv(1.0, mathSqrt(2.0));
+  `a0 = pauliZ;
+  `a1 = pauliX;
+  `b0 = cmatScaleReal(cmatAdd(pauliZ, pauliX), invS2);
+  `b1 = cmatScaleReal(cmatSub(pauliZ, pauliX), invS2);
+  `op = cmatAdd(cmatKron(a0, cmatAdd(b0, b1)), cmatKron(a1, cmatSub(b0, b1)));
+  cmatTraceReal(cmatMul(rho, op))
+};
+
+# --- Gibbs / KMS Thermal States, Modular Flow & Connes Cocycle (Ch. 11.9, 12.5) ---
+
+# Canonical Gibbs state rho_beta = exp(-beta * H) / Z (shifted by E_min for numerical stability)
+`gibbsState = { ComplexMat`h * Float64`beta ~>> ComplexMat :
+  (`vals, `u) = eigHerm(h);
+  `eMin = f64Get(vals.data, 0);
+  `ws = local List(Float64) [];
+  for `lam in vals.data do
+    ws := listAppend(ws.get, mathExp(0.0 - beta × (lam - eMin)))
+  od;
+  `z = f64Sum(ws.get);
+  `ps = local List(Float64) [];
+  for `w in ws.get do ps := listAppend(ps.get, floatDiv(w, z)) od;
+  `dMat = cdiagReal(ps.get);
+  cmatMul(cmatMul(u, dMat), cmatDag(u))
+};
+
+# Thermodynamic potentials for Hamiltonian H at inverse temperature beta:
+# returns (freeEnergy F, meanEnergy <H>, entropy S) verifying F = <H> - S/beta!
+`gibbsThermo = { ComplexMat`h * Float64`beta ~>> (Float64 * Float64 * Float64) :
+  (`vals, `u) = eigHerm(h);
+  `eMin = f64Get(vals.data, 0);
+  `ws = local List(Float64) [];
+  for `lam in vals.data do
+    ws := listAppend(ws.get, mathExp(0.0 - beta × (lam - eMin)))
+  od;
+  `zShift = f64Sum(ws.get);
+  `fVal = eMin - floatDiv(mathLog(zShift), beta);
+  `rho = gibbsState(h, beta);
+  `eMean = cmatTraceReal(cmatMul(rho, h));
+  `sVal = vonNeumannEntropy(rho);
+  (fVal, eMean, sVal)
+};
+
+# Tomita-Takesaki modular automorphism group sigma_t^phi(x) = rho^{i t} x rho^{-i t}
+# for faithful state phi(x) = Tr(rho * x) on M_n(C) (Ch. 11.9)
+`modularFlow = { ComplexMat`rho * Float64`t * ComplexMat`x ~>> ComplexMat :
+  `uPos = cmatPowIHerm(rho, t);
+  `uNeg = cmatDag(uPos);
+  cmatMul(cmatMul(uPos, x), uNeg)
+};
+
+# Connes Radon-Nikodym cocycle (D psi : D phi)_t = rho_psi^{i t} * rho_phi^{-i t}
+# Intertwines modular flows: sigma_t^psi(x) = u_t * sigma_t^phi(x) * u_t^*
+# Satisfies the 1-cocycle identity: u_{s+t} = u_s * sigma_s^phi(u_t)
+`connesCocycle = { ComplexMat`rhoPsi * ComplexMat`rhoPhi * Float64`t ~>> ComplexMat :
+  `a = cmatPowIHerm(rhoPsi, t);
+  `b = cmatPowIHerm(rhoPhi, 0.0 - t);
+  cmatMul(a, b)
+};
+
+%^export all

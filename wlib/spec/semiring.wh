@@ -1,0 +1,39 @@
+%/include wombat.wh
+# wlib/spec/semiring.wh -- Topos-Founded Semirings & Characteristic-One Idempotent Semifields
+#
+# Formalizes the characteristic-one semifield R_+^max (max-plus / min-plus tropical
+# arithmetic) from Connes & Khalkhali, "Spectral Frontiers" (Ch. 12.8), where
+# addition is idempotent (a ⊕ a = a), multiplication distributes over ⊕, and
+# classical Legendre-Fenchel duality is the idempotent Fourier transform.
+
+%^package wombat.spec.semiring
+
+`SemiringSpec = < :
+  $base = `S : Type;
+  `zero : S;
+  `one  : S;
+  `add  : S * S =>> S;
+  `mul  : S * S =>> S;
+  `addAssoc%  : ∀%{ S`a * S`b * S`c =>> Prop : add(a, add(b, c)) =% add(add(a, b), c) };
+  `addComm%   : ∀%{ S`a * S`b =>> Prop : add(a, b) =% add(b, a) };
+  `addZero%   : ∀%{ S`a =>> Prop : add(a, zero) =% a };
+  `mulAssoc%  : ∀%{ S`a * S`b * S`c =>> Prop : mul(a, mul(b, c)) =% mul(mul(a, b), c) };
+  `mulOne%    : ∀%{ S`a =>> Prop : (mul(a, one) =% a) And% (mul(one, a) =% a) };
+  `mulZero%   : ∀%{ S`a =>> Prop : (mul(a, zero) =% zero) And% (mul(zero, a) =% zero) };
+  `distribL%  : ∀%{ S`a * S`b * S`c =>> Prop : mul(a, add(b, c)) =% add(mul(a, b), mul(a, c)) };
+  `distribR%  : ∀%{ S`a * S`b * S`c =>> Prop : mul(add(a, b), c) =% add(mul(a, c), mul(b, c)) };
+>;
+
+# Characteristic-one (idempotent) semiring: a ⊕ a = a (equivalently 1 ⊕ 1 = 1)
+`IdempotentSemiringSpec = < SemiringSpec :
+  `addIdem% : ∀%{ S`a =>> Prop : add(a, a) =% a };
+>;
+
+# Characteristic-one semifield (e.g. R_+^max / Tropical max-plus): every nonzero element is invertible
+`IdempotentSemifieldSpec = < IdempotentSemiringSpec :
+  `mulComm% : ∀%{ S`a * S`b =>> Prop : mul(a, b) =% mul(b, a) };
+  `inv      : S => S;
+  `mulInv%  : ∀%{ S`a =>> Prop : (a ≠% zero) Implies% (mul(a, inv(a)) =% one) };
+>;
+
+%^export all

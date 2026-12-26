@@ -1,0 +1,177 @@
+# wlib/sciw/bigfloat.wh -- Arbitrary-Precision Floating-Point Engine (`BigFloat`)
+#
+# Built directly on Wombat4's zero-dependency C99 `W_BIGFLOAT` arbitrary-precision
+# runtime (64 to 4096 bits) and arbitrary-precision Jacobi eigensolver (`bfSymEig`).
+# Enables high-precision spectral number theory (Connes-Khalkhali Ch. 13 semilocal
+# Weil quadratic form eigenvalues down to 10^{-60} and beyond!).
+
+%^package wombat.sciw.bigfloat
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+
+`isBigFloat = { Any`x =>> Bool : valTag(x) == "bigfloat" };
+
+`bf = { Any`x * Nat`prec ~>> Any :
+  `t = valTag(x);
+  ({ : t = "bigfloat"; bfFromFloat(x, prec) } ~
+   { : t = "int"; bfFromInt(x, prec) } ~
+   { : t = "float"; bfFromFloat(x, prec) } ~
+   { : t = "str"; bfFromStr(x, prec) } ~
+   { : t = "struct:CFrac";
+     x.inm = 0;
+     bfDiv(bfFromInt(x.rn, prec), bfFromInt(x.rd, prec))
+   } ~
+   { : @⊥ })(unit)
+};
+
+`bf256 = { Any`x ~>> Any : bf(x, 256) };
+`bf384 = { Any`x ~>> Any : bf(x, 384) };
+`bf512 = { Any`x ~>> Any : bf(x, 512) };
+
+`bfZero = { Nat`prec ~>> Any : bfFromInt(0, prec) };
+`bfOne  = { Nat`prec ~>> Any : bfFromInt(1, prec) };
+`bfTwo  = { Nat`prec ~>> Any : bfFromInt(2, prec) };
+`bfHalf = { Nat`prec ~>> Any : bfDiv(bfFromInt(1, prec), bfFromInt(2, prec)) };
+
+`bfLt = { Any`a * Any`b ~>> Bool : bfCmp(a, b) <? 0 };
+`bfLe = { Any`a * Any`b ~>> Bool : bfCmp(a, b) <=? 0 };
+`bfGt = { Any`a * Any`b ~>> Bool : bfCmp(a, b) >? 0 };
+`bfGe = { Any`a * Any`b ~>> Bool : bfCmp(a, b) >=? 0 };
+`bfEq = { Any`a * Any`b ~>> Bool : bfCmp(a, b) == 0 };
+
+`bfLog2 = { Nat`prec ~>> Any : bfLog(bfFromInt(2, prec)) };
+
+# Arbitrary-precision Euler-Mascheroni constant gamma via Brent-McMillan / asymptotic
+# harmonic series + Bernoulli correction (accurate to >50 digits at prec >= 256)
+`bfEulerGamma = { Nat`prec ~>> Any :
+  # Use high-precision string literal (100 decimal digits of Euler's gamma)
+  bfFromStr("0.5772156649015328606065120900824024310421593359399235988057672348848677267776646709369470632917467495", prec)
+};
+
+# Arbitrary-precision harmonic number H_n = sum_{k=1}^n 1/k
+`bfHarmonic = { Nat`n * Nat`prec ~>> Any :
+  `acc = local(Any, bfZero(prec));
+  `one = bfOne(prec);
+  `k = local Nat 1;
+  `loop = { :
+    ({ : k.get > n; unit } ~
+     { :
+       acc := bfAdd(acc.get, bfDiv(one, bfFromInt(k.get, prec)));
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  acc.get
+};
+
+# Arbitrary-precision Gauss-Legendre quadrature nodes/weights on [a, b] using Newton's method
+# (essential for computing high-precision Weil quadratic form / prolate integrals!)
+`bfGaussLegendre = { Nat`n * Nat`prec ~>> (List(Any) * List(Any)) :
+  `wp = prec + 32;
+  `pi = bfPi(wp);
+  `one = bfOne(wp);
+  `two = bfTwo(wp);
+  `zero = bfZero(wp);
+  `xs = local List(Any) [];
+  `ws = local List(Any) [];
+  `nf = bfFromInt(n, wp);
+  `denPi = bfAdd(nf, bfDiv(one, two));
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       # Initial guess cos(pi * (i + 0.75) / (n + 0.5))
+       `num = bfAdd(bfFromInt(i.get, wp), bfFromStr("0.75", wp));
+       `x = local(Any, bfCos(bfDiv(bfMul(pi, num), denPi)));
+       `dp = local(Any, one);
+       `it = local Nat 0;
+       `nL = { :
+         ({ : it.get >= 14; unit } ~
+          { :
+            # Three-term recurrence for P_n(x) and P'_n(x)
+            `p0 = local(Any, one);
+            `p1 = local(Any, x.get);
+            `k = local Nat 2;
+            `rL = { :
+              ({ : k.get > n; unit } ~
+               { :
+                 `bk = bfFromInt(k.get, wp);
+                 `c1 = bfFromInt(2 × k.get - 1, wp);
+                 `c2 = bfFromInt(k.get - 1, wp);
+                 `p2 = bfDiv(bfSub(bfMul(bfMul(c1, x.get), p1.get), bfMul(c2, p0.get)), bk);
+                 p0 := p1.get;
+                 p1 := p2;
+                 k +:= 1; rL()
+               })(unit)
+            };
+            rL();
+            `x2m1 = bfSub(bfMul(x.get, x.get), one);
+            `deriv = bfDiv(bfMul(nf, bfSub(bfMul(x.get, p1.get), p0.get)), x2m1);
+            dp := deriv;
+            `step = bfDiv(p1.get, deriv);
+            x := bfSub(x.get, step);
+            it +:= 1; nL()
+          })(unit)
+       };
+       nL();
+       `x2 = bfMul(x.get, x.get);
+       `w = bfDiv(two, bfMul(bfSub(one, x2), bfMul(dp.get, dp.get)));
+       xs := listAppend(xs.get, bf(x.get, prec));
+       ws := listAppend(ws.get, bf(w, prec));
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  (xs.get, ws.get)
+};
+
+# Arbitrary-precision symmetric eigensolver returning (List(BigFloat) vals, List(List(BigFloat)) vecsRows)
+`bfEigSym = { List(List(Any))`rows * Nat`prec ~>> (List(Any) * List(List(Any))) :
+  `n = rows.length;
+  `flat = local List(Any) [];
+  for `row in rows do
+    row.length = n;
+    for `x in row do flat := listAppend(flat.get, bf(x, prec)) od
+  od;
+  (`vals, `vflat) = bfSymEig(flat.get, n, prec);
+  `vrows = local List(List(Any)) [];
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get >= n; unit } ~
+     { :
+       `row = local List(Any) [];
+       `c = local Nat 0;
+       `cL = { :
+         ({ : c.get >= n; unit } ~
+          { : row := listAppend(row.get, vflat.at(r.get × n + c.get)); c +:= 1; cL() })(unit)
+       };
+       cL();
+       vrows := listAppend(vrows.get, row.get);
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  (vals, vrows.get)
+};
+
+`bfLinSolve = { List(List(Any))`rows * List(Any)`rhs * Nat`prec ~>> (Bool * List(Any)) :
+  `n = rows.length;
+  rhs.length = n;
+  `flat = local List(Any) [];
+  for `row in rows do
+    row.length = n;
+    for `x in row do flat := listAppend(flat.get, bf(x, prec)) od
+  od;
+  `bvec = local List(Any) [];
+  for `y in rhs do bvec := listAppend(bvec.get, bf(y, prec)) od;
+  bfSolve((flat.get, bvec.get, n, prec))
+};
+
+`bfToLatex = { Any`x ~>> String :
+  bfToStr(x, 22)
+};
+
+%^export all

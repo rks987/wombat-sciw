@@ -1,0 +1,642 @@
+# wlib/sciw/spectral.wh -- Noncommutative Geometry, Spectral Triples, Connes Distance,
+#                          Inner Fluctuations, Entropic Spectral Action, Podles S_q^2,
+#                          Noncommutative Torus A_theta & Connes-van Suijlekom Truncations
+#
+# Implements Connes & Khalkhali, "Spectral Frontiers" (Ch. 10.10-10.11, Ch. 14.5, Ch. 16).
+
+%^package wombat.sciw.spectral
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.linalg
+%^import wombat.sciw.complex_la
+%^import wombat.sciw.optim
+
+`SP_PI = 3.14159265358979323846;
+
+# --- Spectral Triples & Real Spectral Triples (Ch. 16.7-16.9) ---
+
+`SpectralTripleVal = < :
+  `name : String;
+  `dimH : Nat;
+  `dirac : ComplexMat;
+  `algBasis : List(ComplexMat);
+  `hasReal : Bool;
+  `jMat : ComplexMat;      # antiunitary J(psi) = jMat * conj(psi)
+  `hasGamma : Bool;
+  `gamma : ComplexMat;
+  `koDim : Int;            # 0..7 (or -1 if not real)
+>;
+
+`isSpectralTriple = { Any`x =>> Bool : valTag(x) == "struct:SpectralTripleVal" };
+
+# KO-dimension mod 8 sign table (eps, eps', eps'') from Connes-Khalkhali Ch. 16.7
+#   J^2 = eps,  J D = eps' D J,  J gamma = eps'' gamma J  (eps'' = 0 for odd KO-dim)
+`koDimSigns = { Int`k ~>> (Int * Int * Int) :
+  `m = intMod(k, 8);
+  ({ : m = 0; (1, 1, 1) } ~
+   { : m = 1; (1, 0 - 1, 0) } ~
+   { : m = 2; (0 - 1, 1, 0 - 1) } ~
+   { : m = 3; (0 - 1, 1, 0) } ~
+   { : m = 4; (0 - 1, 1, 1) } ~
+   { : m = 5; (0 - 1, 0 - 1, 0) } ~
+   { : m = 6; (1, 1, 0 - 1) } ~
+   { : m = 7; (1, 1, 0) } ~
+   { : (1, 1, 1) })(unit)
+};
+
+# Opposite algebra representation b^0 = J b^* J^{-1} = jMat * b^T * jMat^*
+`realOppAction = { ComplexMat`jMat * ComplexMat`b ~>> ComplexMat :
+  cmatMul(cmatMul(jMat, cmatTrans(b)), cmatDag(jMat))
+};
+
+# Real conjugation of an operator by J: J X J^{-1} = jMat * conj(X) * jMat^*
+`realConjOp = { ComplexMat`jMat * ComplexMat`x ~>> ComplexMat :
+  cmatMul(cmatMul(jMat, cmatConj(x)), cmatDag(jMat))
+};
+
+`makeSpectralTriple = { String`name * ComplexMat`dirac * List(ComplexMat)`algBasis ~>> SpectralTripleVal :
+  `n = dirac.rows;
+  @<SpectralTripleVal :
+    name = name; dimH = n; dirac = dirac; algBasis = algBasis;
+    hasReal = Bool.false; jMat = ceye(n);
+    hasGamma = Bool.false; gamma = ceye(n);
+    koDim = 0 - 1;
+  >
+};
+
+`makeRealSpectralTriple = { String`name * ComplexMat`dirac * List(ComplexMat)`algBasis * ComplexMat`jMat * ComplexMat`gamma * Bool`hasGamma * Int`koDim ~>> SpectralTripleVal :
+  `n = dirac.rows;
+  @<SpectralTripleVal :
+    name = name; dimH = n; dirac = dirac; algBasis = algBasis;
+    hasReal = Bool.true; jMat = jMat;
+    hasGamma = hasGamma; gamma = gamma;
+    koDim = koDim;
+  >
+};
+
+# Live axiom checker for a finite spectral triple (A, H, D; J, gamma):
+# Returns (allCoreOk, order0Err, order1Err, koErr, gammaErr)
+`verifySpectralTriple = { SpectralTripleVal`st * Float64`tol ~>> (Bool * Float64 * Float64 * Float64 * Float64) :
+  `n = st.dimH;
+  `dHermErr = cmatFrobNorm(cmatSub(st.dirac, cmatDag(st.dirac)));
+  `gammaErr = local Float64 0.0;
+  ({ : st.hasGamma = Bool.true;
+     `e1 = cmatFrobNorm(cmatSub(st.gamma, cmatDag(st.gamma)));
+     `e2 = cmatFrobNorm(cmatSub(cmatMul(st.gamma, st.gamma), ceye(n)));
+     `e3 = cmatFrobNorm(cmatAntiComm(st.gamma, st.dirac));
+     `mx = local(Float64, ({ : e1 >= e2; e1 } ~ { : e2 })(unit));
+     ({ : e3 > mx.get; mx := e3 } ~ { : unit })(unit);
+     for `a in st.algBasis do
+       `ea = cmatFrobNorm(cmatComm(st.gamma, a));
+       ({ : ea > mx.get; mx := ea } ~ { : unit })(unit)
+     od;
+     gammaErr := mx.get
+   } ~ { : unit })(unit);
+  `koErr = local Float64 0.0;
+  `ord0Err = local Float64 0.0;
+  `ord1Err = local Float64 0.0;
+  ({ : st.hasReal = Bool.true;
+     (`eps, `epsP, `epsPP) = koDimSigns(st.koDim);
+     `jU = cmatFrobNorm(cmatSub(cmatMul(cmatDag(st.jMat), st.jMat), ceye(n)));
+     `jSq = cmatFrobNorm(cmatSub(cmatMul(st.jMat, cmatConj(st.jMat)), cmatScaleReal(ceye(n), intToFloat(eps))));
+     `jD = cmatFrobNorm(cmatSub(cmatMul(st.jMat, cmatConj(st.dirac)), cmatScaleReal(cmatMul(st.dirac, st.jMat), intToFloat(epsP))));
+     `jG = ({ : st.hasGamma = Bool.true;
+              cmatFrobNorm(cmatSub(cmatMul(st.jMat, cmatConj(st.gamma)), cmatScaleReal(cmatMul(st.gamma, st.jMat), intToFloat(epsPP))))
+            } ~ { : 0.0 })(unit);
+     `kmx = local(Float64, jU);
+     ({ : jSq > kmx.get; kmx := jSq } ~ { : unit })(unit);
+     ({ : jD > kmx.get; kmx := jD } ~ { : unit })(unit);
+     ({ : jG > kmx.get; kmx := jG } ~ { : unit })(unit);
+     koErr := kmx.get;
+     for `a in st.algBasis do
+       `da = cmatComm(st.dirac, a);
+       for `b in st.algBasis do
+         `b0 = realOppAction(st.jMat, b);
+         `e0 = cmatFrobNorm(cmatComm(a, b0));
+         `e1 = cmatFrobNorm(cmatComm(da, b0));
+         ({ : e0 > ord0Err.get; ord0Err := e0 } ~ { : unit })(unit);
+         ({ : e1 > ord1Err.get; ord1Err := e1 } ~ { : unit })(unit)
+       od
+     od
+   } ~ { : unit })(unit);
+  `coreOk = listAllTrue([
+    dHermErr <=? tol,
+    gammaErr.get <=? tol,
+    koErr.get <=? tol,
+    ord0Err.get <=? tol
+  ]);
+  (coreOk, ord0Err.get, ord1Err.get, koErr.get, gammaErr.get)
+};
+
+# --- Canonical Finite Spectral Triples (Ch. 16.3, 16.8, 16.9) ---
+
+# Connes's Two-Point Space (Ch. 16.3): A = C ⊕ C, H = C^2, D = [[0, m], [m, 0]], gamma = diag(1, -1)
+# Exact spectral distance d(p1, p2) = 1 / |m|!
+`twoPointTriple = { Float64`mass ~>> SpectralTripleVal :
+  `d = cmat([[0.0, mass], [mass, 0.0]], [[0.0, 0.0], [0.0, 0.0]]);
+  `gam = cdiagReal([1.0, 0.0 - 1.0]);
+  `p1 = cdiagReal([1.0, 0.0]);
+  `p2 = cdiagReal([0.0, 1.0]);
+  @<SpectralTripleVal :
+    name = "TwoPoint"; dimH = 2; dirac = d; algBasis = [p1, p2];
+    hasReal = Bool.false; jMat = ceye(2);
+    hasGamma = Bool.true; gamma = gam;
+    koDim = 0;
+  >
+};
+
+# Finite KO-dimension 6 Real Spectral Triple (Standard Model / Majorana neutrino prototype, Ch. 16.8-16.9):
+#   H_F = C^4 = (nu_L, nu_R, anti-nu_L, anti-nu_R)
+#   gamma = diag(+1, -1, -1, +1)  (opposite chirality on antiparticles!)
+#   J = [[0, I_2], [I_2, 0]] * conj  =>  J^2 = +1, J gamma = -gamma J (KO-dim 6!)
+#   D_F = [[0, y, 0, 0], [y, 0, 0, M], [0, 0, 0, y], [0, M, y, 0]]
+#         (y = Dirac/Yukawa mass, M = Majorana mass coupling nu_R <-> anti-nu_R!)
+#   Algebra A_F = C ⊕ C acting as diag(a, b, b, b) (left-right split with b on right/anti!)
+#   When M = 0: order-1 holds for full diag(a, b, b, b);
+#   When M != 0: order-1 holds for the subalgebra where a_R = b (same on nu_R and anti-nu_R),
+#                and breaks on diag(a, b, c, c) unless b = c (exact Pati-Salam -> SM selection!).
+`koDim6FermionTriple = { Float64`yukawa * Float64`majorana * Bool`smSubalgebra ~>> SpectralTripleVal :
+  `z4 = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]];
+  `d = cmat([
+    [0.0,    yukawa,   0.0,    0.0],
+    [yukawa, 0.0,      0.0,    majorana],
+    [0.0,    0.0,      0.0,    yukawa],
+    [0.0,    majorana, yukawa, 0.0]
+  ], z4);
+  `jM = cmat([
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0]
+  ], z4);
+  `gam = cdiagReal([1.0, 0.0 - 1.0, 0.0 - 1.0, 1.0]);
+  # SM subalgebra: diag(lambda, mu, mu, mu) commutes with Majorana M in [[D,a], b^0] = 0!
+  # Extended algebra: diag(lambda, mu, nu, nu) breaks order-1 when majorana != 0!
+  `basis = ({ : smSubalgebra = Bool.true;
+     [cdiagReal([1.0, 0.0, 0.0, 0.0]), cdiagReal([0.0, 1.0, 1.0, 1.0])]
+   } ~
+   { :
+     [cdiagReal([1.0, 0.0, 0.0, 0.0]), cdiagReal([0.0, 1.0, 0.0, 0.0]), cdiagReal([0.0, 0.0, 1.0, 1.0])]
+   })(unit);
+  makeRealSpectralTriple("KO6_Fermion", d, basis, jM, gam, Bool.true, 6)
+};
+
+# --- Inner Fluctuations & Semigroup Pert(A) (Ch. 16.9) ---
+
+# Linear inner fluctuation A_(1) = sum_i a_i [D, b_i]
+`innerFluctuation1 = { ComplexMat`dirac * List(ComplexMat)`aList * List(ComplexMat)`bList ~>> ComplexMat :
+  `n = dirac.rows;
+  aList.length = bList.length;
+  `acc = local(ComplexMat, czeros(n, n));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= aList.length; unit } ~
+     { :
+       `term = cmatMul(aList.at(i.get), cmatComm(dirac, bList.at(i.get)));
+       acc := cmatAdd(acc.get, term);
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  acc.get
+};
+
+# Full real inner fluctuation (Ch. 16.9, with and without order-1 condition!):
+#   D_A = D + A_(1) + eps' * J A_(1) J^{-1} + A_(2)
+# where A_(2) = sum_i a_i [eps' * J A_(1) J^{-1}, b_i] (vanishes under order-1, nonzero for Pati-Salam!)
+# Returns (D_A, A_1, A_2)
+`innerFluctuationReal = { SpectralTripleVal`st * List(ComplexMat)`aList * List(ComplexMat)`bList ~>> (ComplexMat * ComplexMat * ComplexMat) :
+  (`eps, `epsP, `epsPP) = koDimSigns(st.koDim);
+  `a1 = innerFluctuation1(st.dirac, aList, bList);
+  `a1Tilde = cmatScaleReal(realConjOp(st.jMat, a1), intToFloat(epsP));
+  `a2 = innerFluctuation1(a1Tilde, aList, bList);
+  `dFluct = cmatAdd(cmatAdd(st.dirac, a1), cmatAdd(a1Tilde, a2));
+  (dFluct, a1, a2)
+};
+
+# --- Connes Spectral Distance & Connes-van Suijlekom Truncated Circle S^1 (Ch. 16.3, 16.12) ---
+
+# Compute Connes spectral distance d(phi1, phi2) = sup { |phi1(a) - phi2(a)| / ||[D, a]||_op }
+# over the real linear span of Hermitian operator basis `hermBasis` (scale-invariant optimization!)
+`connesDistanceSpan = { ComplexMat`dirac * List(ComplexMat)`hermBasis * ComplexMat`rho1 * ComplexMat`rho2 ~>> Float64 :
+  `m = hermBasis.length;
+  m > 0;
+  `rhoDiff = cmatSub(rho1, rho2);
+  # Precompute state differences delta_k = Tr((rho1 - rho2) E_k) and commutators C_k = [D, E_k]
+  `deltas = local List(Float64) [];
+  `comms = local List(ComplexMat) [];
+  for `ek in hermBasis do
+    deltas := listAppend(deltas.get, cmatTraceReal(cmatMul(rhoDiff, ek)));
+    comms := listAppend(comms.get, cmatComm(dirac, ek))
+  od;
+  `n = dirac.rows;
+  `evalRatio = { List(Float64)`cList ~>> Float64 :
+    `num = local Float64 0.0;
+    `cSum = local(ComplexMat, czeros(n, n));
+    `k = local Nat 0;
+    `kL = { :
+      ({ : k.get >= m; unit } ~
+       { :
+         `ck = cList.at(k.get);
+         num := num.get + ck × deltas.get.at(k.get);
+         cSum := cmatAdd(cSum.get, cmatScaleReal(comms.get.at(k.get), ck));
+         k +:= 1; kL()
+       })(unit)
+    };
+    kL();
+    `den = cmatOpNorm(cSum.get);
+    ({ : den <= 0.000000000000001; 0.0 } ~ { : floatDiv(mathAbs(num.get), den) })(unit)
+  };
+  # Initial guess aligned with delta vector (exact for 1D span like two-point space!)
+  ({ : m = 1; evalRatio(deltas.get) } ~
+   { :
+     `dNorm = f64Norm(f64FromList(deltas.get));
+     `cInit = ({ : dNorm > 0.000000000001;
+                  f64ToList(f64Scale(f64FromList(deltas.get), floatDiv(1.0, dNorm)))
+                } ~ { : deltas.get })(unit);
+     `negObj = { List(Float64)`x ~>> Float64 : 0.0 - evalRatio(x) };
+     `res = nelderMeadMinimize(negObj, cInit, 0.25, 0.000000001, 1200);
+     0.0 - res.fun
+   })(unit)
+};
+
+# Connes-van Suijlekom Truncated Circle S^1 Operator System (Ch. 16.12):
+#   H_N = C^N (Fourier modes 0..N-1), D_N = diag(0, 1, ..., N-1) (commutator [D, T]_{jk} = (j-k) T_{jk})
+#   By rotational & reflection symmetry of S^1, shifting midpoint (theta1+theta2)/2 -> 0 places the
+#   two Fejer states at +-alpha (alpha = (theta2 - theta1)/2), where the optimal Lipschitz Toeplitz
+#   operator is purely odd: T = sum_{r=1}^{N-1} c_r T_r^sin (exact reduction, zero loss of optimality!).
+`circleFejerState = { Nat`n * Float64`theta ~>> ComplexMat :
+  `s = floatDiv(1.0, mathSqrt(intToFloat(n)));
+  `vr = local List(Float64) [];
+  `vi = local List(Float64) [];
+  `k = local Nat 0;
+  `loop = { :
+    ({ : k.get >= n; unit } ~
+     { :
+       `ang = intToFloat(k.get) × theta;
+       vr := listAppend(vr.get, s × mathCos(ang));
+       vi := listAppend(vi.get, s × mathSin(ang));
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  # |v><v|
+  `rs = local List(Float64) [];
+  `is = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `ar = vr.get.at(i.get); `ai = vi.get.at(i.get);
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            `br = vr.get.at(j.get); `bi = vi.get.at(j.get);
+            rs := listAppend(rs.get, ar × br + ai × bi);
+            is := listAppend(is.get, ai × br - ar × bi);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<ComplexMat : rows = n; cols = n; re = f64FromList(rs.get); im = f64FromList(is.get);>
+};
+
+`circleTruncatedDistance = { Nat`n * Float64`theta1 * Float64`theta2 ~>> Float64 :
+  `alpha = 0.5 × (theta2 - theta1);
+  # Dirac operator D = diag(0, 1, ..., n-1)
+  `dVals = local List(Float64) [];
+  `k = local Nat 0;
+  `dL = { : ({ : k.get >= n; unit } ~ { : dVals := listAppend(dVals.get, intToFloat(k.get)); k +:= 1; dL() })(unit) };
+  dL();
+  `dirac = cdiagReal(dVals.get);
+  `rho1 = circleFejerState(n, 0.0 - alpha);
+  `rho2 = circleFejerState(n, alpha);
+  `rhoDiff = cmatSub(rho1, rho2);
+  # Odd Hermitian Toeplitz basis T_r^sin (+i on subdiagonal r, -i on superdiagonal r),
+  # retaining only symmetry-active modes (|Tr((rho1-rho2) T_r)| > 1e-12)
+  `maxR = ({ : n - 1 <= 9; n - 1 } ~ { : 9 })(unit);
+  `basis = local List(ComplexMat) [];
+  `r = local Nat 1;
+  `bL = { :
+    ({ : r.get > maxR; unit } ~
+     { :
+       `sRe = local List(Float64) [];
+       `sIm = local List(Float64) [];
+       `sRowIm = local List(Float64) [];
+       `m = local Nat 0;
+       `mL = { :
+         ({ : m.get >= n; unit } ~
+          { :
+            `isR = m.get == r.get;
+            sRe := listAppend(sRe.get, 0.0);
+            sIm := listAppend(sIm.get, ({ : isR = Bool.true; 1.0 } ~ { : 0.0 })(unit));
+            sRowIm := listAppend(sRowIm.get, ({ : isR = Bool.true; 0.0 - 1.0 } ~ { : 0.0 })(unit));
+            m +:= 1; mL()
+          })(unit)
+       };
+       mL();
+       `tMat = ctoeplitz(sRe.get, sIm.get, sRe.get, sRowIm.get);
+       `delR = mathAbs(cmatTraceReal(cmatMul(rhoDiff, tMat)));
+       ({ : delR > 0.000000000001; basis := listAppend(basis.get, tMat) } ~ { : unit })(unit);
+       r +:= 1; bL()
+     })(unit)
+  };
+  bL();
+  connesDistanceSpan(dirac, basis.get, rho1, rho2)
+};
+
+# --- Heat Kernel, Spectral Zeta, Weyl Counting & Entropic Spectral Action (Ch. 10 & Ch. 16.11) ---
+
+# Heat kernel trace Z(t) = sum_j exp(-t * lam_j^2) for a Dirac spectrum
+`heatKernelDirac = { List(Any)`evals * Float64`t ~>> Float64 :
+  `terms = local List(Float64) [];
+  for `lv in evals do
+    `x = asFloatVal(lv);
+    terms := listAppend(terms.get, mathExp(0.0 - t × x × x))
+  od;
+  f64Sum(terms.get)
+};
+
+# Heat kernel trace Z(t) = sum_j exp(-t * mu_j) for a non-negative Laplacian spectrum
+`heatKernelLaplacian = { List(Any)`evals * Float64`t ~>> Float64 :
+  `terms = local List(Float64) [];
+  for `lv in evals do
+    terms := listAppend(terms.get, mathExp(0.0 - t × asFloatVal(lv)))
+  od;
+  f64Sum(terms.get)
+};
+
+# Spectral zeta function zeta_D(s) = sum_{lam != 0} |lam|^{-s}
+`spectralZeta = { List(Any)`evals * Float64`s ~>> Float64 :
+  `terms = local List(Float64) [];
+  for `lv in evals do
+    `ax = mathAbs(asFloatVal(lv));
+    ({ : ax > 0.000000000001; terms := listAppend(terms.get, mathPow(ax, 0.0 - s)) } ~ { : unit })(unit)
+  od;
+  f64Sum(terms.get)
+};
+
+# Weyl eigenvalue counting function N(Lambda) = #{j : |lam_j| <= Lambda}
+`weylCount = { List(Any)`evals * Float64`cutoff ~>> Nat :
+  `cnt = local Nat 0;
+  for `lv in evals do
+    ({ : mathAbs(asFloatVal(lv)) <= cutoff; cnt +:= 1 } ~ { : unit })(unit)
+  od;
+  cnt.get
+};
+
+# Chamseddine-Connes-van Suijlekom entropic spectral action function (Ch. 16.11):
+#   h(x) = log(1 + exp(-x)) + x * exp(-x) / (1 + exp(-x))   (for x >= 0)
+# Equals the von Neumann entropy of a single fermionic mode rho = 1 / (1 + exp(x))!
+`entropicActionH = { Float64`x ~>> Float64 :
+  `ax = mathAbs(x);
+  ({ : ax > 40.0; (1.0 + ax) × mathExp(0.0 - ax) } ~
+   { :
+     `ex = mathExp(0.0 - ax);
+     mathLog(1.0 + ex) + floatDiv(ax × ex, 1.0 + ex)
+   })(unit)
+};
+
+# Entropic spectral action S_ent(D, beta) = Tr(h(beta * |D|))
+`entropicSpectralAction = { List(Any)`diracEvals * Float64`beta ~>> Float64 :
+  `terms = local List(Float64) [];
+  for `lv in diracEvals do
+    terms := listAppend(terms.get, entropicActionH(beta × mathAbs(asFloatVal(lv))))
+  od;
+  f64Sum(terms.get)
+};
+
+# --- Podles Quantum Sphere S_q^2 Spectrum (Ch. 10.11) ---
+# q-integer [x]_q = (q^x - q^{-x}) / (q - q^{-1}), limit q -> 1 is x
+`qNumber = { Float64`x * Float64`q ~>> Float64 :
+  ({ : mathAbs(q - 1.0) < 0.000000001; x } ~
+   { : floatDiv(mathPow(q, x) - mathPow(q, 0.0 - x), q - floatDiv(1.0, q)) })(unit)
+};
+
+# Positive Dirac spectrum of Podles quantum sphere S_q^2 (with multiplicities 2*l + 1):
+# Returns list of (eigenvalue, multiplicity) pairs for l = 1/2, 3/2, ..., maxN - 1/2
+`podlesSphereSpectrum = { Float64`q * Nat`nLevels ~>> List(Float64 * Nat) :
+  `out = local List(Float64 * Nat) [];
+  `k = local Nat 1;
+  `loop = { :
+    ({ : k.get > nLevels; unit } ~
+     { :
+       # l + 1/2 = k, multiplicity 2l + 1 = 2k
+       `lam = qNumber(intToFloat(k.get), q);
+       out := listAppend(out.get, (lam, 2 × k.get));
+       k +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  out.get
+};
+
+# --- Noncommutative Torus A_theta (Ch. 14.5) ---
+
+# Rational clock-and-shift unitary matrices U, V in M_q(C) satisfying U V = exp(2*pi*i*p/q) V U!
+`ncTorusClockShift = { Int`p * Nat`q ~>> (ComplexMat * ComplexMat) :
+  `ur = local List(Float64) [];
+  `ui = local List(Float64) [];
+  `theta = floatDiv(intToFloat(p), intToFloat(q));
+  `k = local Nat 0;
+  `uL = { :
+    ({ : k.get >= q; unit } ~
+     { :
+       `ang = 2.0 × SP_PI × theta × intToFloat(k.get);
+       ur := listAppend(ur.get, mathCos(ang));
+       ui := listAppend(ui.get, mathSin(ang));
+       k +:= 1; uL()
+     })(unit)
+  };
+  uL();
+  `uMat = cdiag(ur.get, ui.get);
+  `vr = local(Any, f64New(q × q, 0.0));
+  `vi = f64New(q × q, 0.0);
+  `j = local Nat 0;
+  `vL = { :
+    ({ : j.get >= q; unit } ~
+     { :
+       `nxt = intMod(j.get + 1, q);
+       vr := f64Set(vr.get, nxt × q + j.get, 1.0);
+       j +:= 1; vL()
+     })(unit)
+  };
+  vL();
+  `vMat = @<ComplexMat : rows = q; cols = q; re = vr.get; im = vi;>;
+  (uMat, vMat)
+};
+
+# Almost Mathieu / Harper operator H_{p/q} = U + U^* + V + V^* (Hofstadter butterfly spectrum!)
+`harperOperator = { Int`p * Nat`q ~>> ComplexMat :
+  (`u, `v) = ncTorusClockShift(p, q);
+  cmatAdd(cmatAdd(u, cmatDag(u)), cmatAdd(v, cmatDag(v)))
+};
+
+# Truncated Smooth Noncommutative Torus C^infty(T^2_theta) (for ANY real/irrational theta, Ch. 14.5.4)
+# Represented as (2M+1) x (2M+1) Fourier mode matrices a_{m,n} for m, n in [-M, M]
+`NCTorusElem = < :
+  `theta : Float64;
+  `maxMode : Nat;
+  `re : Any;   # Float64Array of size (2M+1)^2
+  `im : Any;   # Float64Array of size (2M+1)^2
+>;
+
+`ncTorusZero = { Float64`theta * Nat`maxM ~>> NCTorusElem :
+  `s = 2 × maxM + 1;
+  @<NCTorusElem : theta = theta; maxMode = maxM; re = f64New(s × s, 0.0); im = f64New(s × s, 0.0);>
+};
+
+`ncTorusMode = { Float64`theta * Nat`maxM * Int`m * Int`n * Float64`cr * Float64`ci ~>> NCTorusElem :
+  `s = 2 × maxM + 1;
+  `imIdx = m + maxM; `inIdx = n + maxM;
+  `k = imIdx × s + inIdx;
+  @<NCTorusElem :
+    theta = theta; maxMode = maxM;
+    re = f64Set(f64New(s × s, 0.0), k, cr);
+    im = f64Set(f64New(s × s, 0.0), k, ci);
+  >
+};
+
+`ncTorusAdd = { NCTorusElem`a * NCTorusElem`b ~>> NCTorusElem :
+  a.maxMode = b.maxMode;
+  @<NCTorusElem : theta = a.theta; maxMode = a.maxMode; re = f64Add(a.re, b.re); im = f64Add(a.im, b.im);>
+};
+
+`ncTorusSub = { NCTorusElem`a * NCTorusElem`b ~>> NCTorusElem :
+  a.maxMode = b.maxMode;
+  @<NCTorusElem : theta = a.theta; maxMode = a.maxMode; re = f64Sub(a.re, b.re); im = f64Sub(a.im, b.im);>
+};
+
+# Twisted convolution product on C^infty(T^2_theta): U^j V^k U^p V^q = exp(-2*pi*i*theta*k*p) U^{j+p} V^{k+q}
+`ncTorusMul = { NCTorusElem`a * NCTorusElem`b ~>> NCTorusElem :
+  a.maxMode = b.maxMode;
+  `M = a.maxMode;
+  `s = 2 × M + 1;
+  `outR = local(Any, f64New(s × s, 0.0));
+  `outI = local(Any, f64New(s × s, 0.0));
+  `twoPiTh = 2.0 × SP_PI × a.theta;
+  `i1 = local Nat 0;
+  `l1 = { :
+    ({ : i1.get >= s; unit } ~
+     { :
+       `j = i1.get - M;
+       `i2 = local Nat 0;
+       `l2 = { :
+         ({ : i2.get >= s; unit } ~
+          { :
+            `k = i2.get - M;
+            `idxA = i1.get × s + i2.get;
+            `ar = f64Get(a.re, idxA); `ai = f64Get(a.im, idxA);
+            ({ : mathAbs(ar) + mathAbs(ai) > 0.000000000000001;
+               `p1 = local Nat 0;
+               `l3 = { :
+                 ({ : p1.get >= s; unit } ~
+                  { :
+                    `p = p1.get - M;
+                    `om = j + p;
+                    ({ : om >= 0 - M; om <= M;
+                       `ph = 0.0 - twoPiTh × intToFloat(k × p);
+                       `cph = mathCos(ph); `sph = mathSin(ph);
+                       `p2 = local Nat 0;
+                       `l4 = { :
+                         ({ : p2.get >= s; unit } ~
+                          { :
+                            `q = p2.get - M;
+                            `on = k + q;
+                            ({ : on >= 0 - M; on <= M;
+                               `idxB = p1.get × s + p2.get;
+                               `br = f64Get(b.re, idxB); `bi = f64Get(b.im, idxB);
+                               ({ : mathAbs(br) + mathAbs(bi) > 0.000000000000001;
+                                  # (ar + i ai)*(br + i bi)*(cph + i sph)
+                                  `abR = ar × br - ai × bi;
+                                  `abI = ar × bi + ai × br;
+                                  `tr = abR × cph - abI × sph;
+                                  `ti = abR × sph + abI × cph;
+                                  `idxO = (om + M) × s + (on + M);
+                                  outR := f64Set(outR.get, idxO, f64Get(outR.get, idxO) + tr);
+                                  outI := f64Set(outI.get, idxO, f64Get(outI.get, idxO) + ti)
+                                } ~ { : unit })(unit)
+                             } ~ { : unit })(unit);
+                            p2 +:= 1; l4()
+                          })(unit)
+                       };
+                       l4()
+                     } ~ { : unit })(unit);
+                    p1 +:= 1; l3()
+                  })(unit)
+               };
+               l3()
+             } ~ { : unit })(unit);
+            i2 +:= 1; l2()
+          })(unit)
+       };
+       l2();
+       i1 +:= 1; l1()
+     })(unit)
+  };
+  l1();
+  @<NCTorusElem : theta = a.theta; maxMode = M; re = outR.get; im = outI.get;>
+};
+
+# Canonical trace phi_0(a) = a_{0,0}
+`ncTorusTrace = { NCTorusElem`a ~>> (Float64 * Float64) :
+  `M = a.maxMode;
+  `s = 2 × M + 1;
+  `k = M × s + M;
+  (f64Get(a.re, k), f64Get(a.im, k))
+};
+
+# Canonical derivations delta_1(U^m V^n) = m U^m V^n, delta_2(U^m V^n) = n U^m V^n (Ch. 14.5.4)
+`ncTorusDeriv = { NCTorusElem`a * Nat`axis ~>> NCTorusElem :
+  `M = a.maxMode;
+  `s = 2 × M + 1;
+  `outR = local(Any, f64New(s × s, 0.0));
+  `outI = local(Any, f64New(s × s, 0.0));
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= s; unit } ~
+     { :
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= s; unit } ~
+          { :
+            `fac = intToFloat(({ : axis = 1; i.get - M } ~ { : j.get - M })(unit));
+            `k = i.get × s + j.get;
+            outR := f64Set(outR.get, k, fac × f64Get(a.re, k));
+            outI := f64Set(outI.get, k, fac × f64Get(a.im, k));
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<NCTorusElem : theta = a.theta; maxMode = M; re = outR.get; im = outI.get;>
+};
+
+`ncTorusNorm = { NCTorusElem`a ~>> Float64 :
+  `nr = f64Norm(a.re); `ni = f64Norm(a.im);
+  mathSqrt(nr × nr + ni × ni)
+};
+
+# Fundamental cyclic 2-cocycle on A_theta (Ch. 14.5.5):
+#   phi_2(a0, a1, a2) = (1 / (2*pi*i)) * phi_0(a0 * (d1(a1)*d2(a2) - d2(a1)*d1(a2)))
+`ncTorusCyclic2Cocycle = { NCTorusElem`a0 * NCTorusElem`a1 * NCTorusElem`a2 ~>> (Float64 * Float64) :
+  `t1 = ncTorusMul(ncTorusDeriv(a1, 1), ncTorusDeriv(a2, 2));
+  `t2 = ncTorusMul(ncTorusDeriv(a1, 2), ncTorusDeriv(a2, 1));
+  `prod = ncTorusMul(a0, ncTorusSub(t1, t2));
+  (`tr, `ti) = ncTorusTrace(prod);
+  # Divide by 2*pi*i => multiply by -i / (2*pi): (tr + i ti) * (-i / 2pi) = (ti - i tr) / 2pi
+  `c = floatDiv(1.0, 2.0 × SP_PI);
+  (ti × c, (0.0 - tr) × c)
+};
+
+%^export all

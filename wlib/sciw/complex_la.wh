@@ -1,0 +1,564 @@
+# wlib/sciw/complex_la.wh -- Unboxed Complex/Hermitian Dense Linear Algebra (`ComplexMat`)
+#
+# Backed by paired contiguous C99 `Float64Array` buffers (`re`, `im`) and native
+# C99 kernels (`c64Gemm`, `c64HermEig`, `c64Svd`). Unlocks quantum mechanics,
+# quantum information, spectral geometry, noncommutative tori, and spectral triples.
+
+%^package wombat.sciw.complex_la
+
+%^import wombat.std.string
+%^import wombat.std.list
+%^import wombat.std.math
+%^import wombat.sciw.rat
+%^import wombat.sciw.linalg
+
+`ComplexMat = < :
+  `rows : Nat;
+  `cols : Nat;
+  `re : Any;   # Float64Array of length rows * cols
+  `im : Any;   # Float64Array of length rows * cols
+>;
+
+`isComplexMat = { Any`x =>> Bool : valTag(x) == "struct:ComplexMat" };
+
+`cmatRaw = { Nat`nr * Nat`nc * Any`reArr * Any`imArr ~>> ComplexMat :
+  @<ComplexMat : rows = nr; cols = nc; re = asF64Arr(reArr); im = asF64Arr(imArr);>
+};
+
+`cmat = { List(Any)`reRows * List(Any)`imRows ~>> ComplexMat :
+  `nr = reRows.length;
+  nr > 0;
+  imRows.length = nr;
+  `nc = reRows.at(0).length;
+  `rs = local List(Float64) [];
+  `is = local List(Float64) [];
+  `i = local Nat 0;
+  `rL = { :
+    ({ : i.get >= nr; unit } ~
+     { :
+       `rr = reRows.at(i.get);
+       `ir = imRows.at(i.get);
+       rr.length = nc;
+       ir.length = nc;
+       `j = local Nat 0;
+       `cL = { :
+         ({ : j.get >= nc; unit } ~
+          { :
+            rs := listAppend(rs.get, asFloatVal(rr.at(j.get)));
+            is := listAppend(is.get, asFloatVal(ir.at(j.get)));
+            j +:= 1; cL()
+          })(unit)
+       };
+       cL();
+       i +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  @<ComplexMat : rows = nr; cols = nc; re = f64FromList(rs.get); im = f64FromList(is.get);>
+};
+
+`cmatFromReal = { TensorVal`a ~>> ComplexMat :
+  a.shape.length = 2;
+  `nr = a.shape.at(0); `nc = a.shape.at(1);
+  @<ComplexMat : rows = nr; cols = nc; re = asF64Arr(a.data); im = f64New(nr × nc, 0.0);>
+};
+
+`cmatFromCFrac = { List(Any)`rows ~>> ComplexMat :
+  `nr = rows.length;
+  nr > 0;
+  `nc = rows.at(0).length;
+  `rs = local List(Float64) [];
+  `is = local List(Float64) [];
+  for `row in rows do
+    row.length = nc;
+    for `x in row do
+      `cf = asCFrac(x);
+      rs := listAppend(rs.get, floatDiv(intToFloat(cf.rn), intToFloat(cf.rd)));
+      is := listAppend(is.get, floatDiv(intToFloat(cf.inm), intToFloat(cf.idn)))
+    od
+  od;
+  @<ComplexMat : rows = nr; cols = nc; re = f64FromList(rs.get); im = f64FromList(is.get);>
+};
+
+`czeros = { Nat`nr * Nat`nc ~>> ComplexMat :
+  @<ComplexMat : rows = nr; cols = nc; re = f64New(nr × nc, 0.0); im = f64New(nr × nc, 0.0);>
+};
+
+`ceye = { Nat`n ~>> ComplexMat :
+  `re = local(Any, f64New(n × n, 0.0));
+  `im = f64New(n × n, 0.0);
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { : re := f64Set(re.get, i.get × n + i.get, 1.0); i +:= 1; loop() })(unit)
+  };
+  loop();
+  @<ComplexMat : rows = n; cols = n; re = re.get; im = im;>
+};
+
+`cdiag = { List(Any)`reVals * List(Any)`imVals ~>> ComplexMat :
+  `n = reVals.length;
+  imVals.length = n;
+  `re = local(Any, f64New(n × n, 0.0));
+  `im = local(Any, f64New(n × n, 0.0));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `k = i.get × n + i.get;
+       re := f64Set(re.get, k, asFloatVal(reVals.at(i.get)));
+       im := f64Set(im.get, k, asFloatVal(imVals.at(i.get)));
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  @<ComplexMat : rows = n; cols = n; re = re.get; im = im.get;>
+};
+
+`cdiagReal = { List(Any)`vals ~>> ComplexMat :
+  `n = vals.length;
+  `re = local(Any, f64New(n × n, 0.0));
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { : re := f64Set(re.get, i.get × n + i.get, asFloatVal(vals.at(i.get))); i +:= 1; loop() })(unit)
+  };
+  loop();
+  @<ComplexMat : rows = n; cols = n; re = re.get; im = f64New(n × n, 0.0);>
+};
+
+# General complex Toeplitz matrix T_{ij} = col[i-j] if i >= j else row[j-i]
+`ctoeplitz = { List(Any)`colRe * List(Any)`colIm * List(Any)`rowRe * List(Any)`rowIm ~>> ComplexMat :
+  `n = colRe.length;
+  colIm.length = n; rowRe.length = n; rowIm.length = n;
+  `rs = local List(Float64) [];
+  `is = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= n; unit } ~
+          { :
+            ({ : i.get >= j.get;
+               `d = i.get - j.get;
+               rs := listAppend(rs.get, asFloatVal(colRe.at(d)));
+               is := listAppend(is.get, asFloatVal(colIm.at(d)))
+             } ~
+             { :
+               `d = j.get - i.get;
+               rs := listAppend(rs.get, asFloatVal(rowRe.at(d)));
+               is := listAppend(is.get, asFloatVal(rowIm.at(d)))
+             })(unit);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<ComplexMat : rows = n; cols = n; re = f64FromList(rs.get); im = f64FromList(is.get);>
+};
+
+# --- Entry Access & Algebraic Operations ---
+
+`cmatGet = { ComplexMat`a * Nat`i * Nat`j ~>> (Float64 * Float64) :
+  `k = i × a.cols + j;
+  (f64Get(a.re, k), f64Get(a.im, k))
+};
+
+`cmatAdd = { ComplexMat`a * ComplexMat`b ~>> ComplexMat :
+  a.rows = b.rows; a.cols = b.cols;
+  @<ComplexMat : rows = a.rows; cols = a.cols; re = f64Add(a.re, b.re); im = f64Add(a.im, b.im);>
+};
+
+`cmatSub = { ComplexMat`a * ComplexMat`b ~>> ComplexMat :
+  a.rows = b.rows; a.cols = b.cols;
+  @<ComplexMat : rows = a.rows; cols = a.cols; re = f64Sub(a.re, b.re); im = f64Sub(a.im, b.im);>
+};
+
+`cmatScaleReal = { ComplexMat`a * Float64`s ~>> ComplexMat :
+  @<ComplexMat : rows = a.rows; cols = a.cols; re = f64Scale(a.re, s); im = f64Scale(a.im, s);>
+};
+
+`cmatScale = { ComplexMat`a * Float64`sr * Float64`si ~>> ComplexMat :
+  `nr = f64Sub(f64Scale(a.re, sr), f64Scale(a.im, si));
+  `ni = f64Add(f64Scale(a.re, si), f64Scale(a.im, sr));
+  @<ComplexMat : rows = a.rows; cols = a.cols; re = nr; im = ni;>
+};
+
+`cmatNeg = { ComplexMat`a ~>> ComplexMat :
+  cmatScaleReal(a, 0.0 - 1.0)
+};
+
+`cmatMul = { ComplexMat`a * ComplexMat`b ~>> ComplexMat :
+  a.cols = b.rows;
+  (`cr, `ci) = c64Gemm((a.re, a.im, b.re, b.im, a.rows, a.cols, b.cols));
+  @<ComplexMat : rows = a.rows; cols = b.cols; re = cr; im = ci;>
+};
+
+`cmatDag = { ComplexMat`a ~>> ComplexMat :
+  `tr = f64Transpose(a.re, a.rows, a.cols);
+  `ti = f64Scale(f64Transpose(a.im, a.rows, a.cols), 0.0 - 1.0);
+  @<ComplexMat : rows = a.cols; cols = a.rows; re = tr; im = ti;>
+};
+
+`cmatTrans = { ComplexMat`a ~>> ComplexMat :
+  @<ComplexMat :
+    rows = a.cols; cols = a.rows;
+    re = f64Transpose(a.re, a.rows, a.cols);
+    im = f64Transpose(a.im, a.rows, a.cols);
+  >
+};
+
+`cmatConj = { ComplexMat`a ~>> ComplexMat :
+  @<ComplexMat : rows = a.rows; cols = a.cols; re = a.re; im = f64Scale(a.im, 0.0 - 1.0);>
+};
+
+`cmatTrace = { ComplexMat`a ~>> (Float64 * Float64) :
+  a.rows = a.cols;
+  `n = a.rows;
+  `dr = local List(Float64) [];
+  `di = local List(Float64) [];
+  `i = local Nat 0;
+  `loop = { :
+    ({ : i.get >= n; unit } ~
+     { :
+       `k = i.get × n + i.get;
+       dr := listAppend(dr.get, f64Get(a.re, k));
+       di := listAppend(di.get, f64Get(a.im, k));
+       i +:= 1; loop()
+     })(unit)
+  };
+  loop();
+  (f64Sum(dr.get), f64Sum(di.get))
+};
+
+`cmatTraceReal = { ComplexMat`a ~>> Float64 :
+  (`tr, `ti) = cmatTrace(a);
+  tr
+};
+
+`cmatFrobNorm = { ComplexMat`a ~>> Float64 :
+  `nr = f64Norm(a.re);
+  `ni = f64Norm(a.im);
+  mathSqrt(nr × nr + ni × ni)
+};
+
+`cmatComm = { ComplexMat`a * ComplexMat`b ~>> ComplexMat :
+  cmatSub(cmatMul(a, b), cmatMul(b, a))
+};
+
+`cmatAntiComm = { ComplexMat`a * ComplexMat`b ~>> ComplexMat :
+  cmatAdd(cmatMul(a, b), cmatMul(b, a))
+};
+
+`cmatPowInt = { ComplexMat`a * Nat`k ~>> ComplexMat :
+  a.rows = a.cols;
+  `res = local(ComplexMat, ceye(a.rows));
+  `base = local(ComplexMat, a);
+  `rem = local Nat k;
+  `loop = { :
+    ({ : rem.get = 0; unit } ~
+     { :
+       ({ : intMod(rem.get, 2) = 1; res := cmatMul(res.get, base.get) } ~ { : unit })(unit);
+       rem := bitShr(rem.get, 1);
+       ({ : rem.get > 0; base := cmatMul(base.get, base.get) } ~ { : unit })(unit);
+       loop()
+     })(unit)
+  };
+  loop();
+  res.get
+};
+
+# --- Tensor (Kronecker) Product, Direct Sum & Partial Traces ---
+
+`cmatKron = { ComplexMat`a * ComplexMat`b ~>> ComplexMat :
+  `ar = a.rows; `ac = a.cols;
+  `br = b.rows; `bc = b.cols;
+  `nr = ar × br; `nc = ac × bc;
+  `rs = local List(Float64) [];
+  `is = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= nr; unit } ~
+     { :
+       `ib = intMod(i.get, br); `ia = (i.get - ib) / br;
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= nc; unit } ~
+          { :
+            `jb = intMod(j.get, bc); `ja = (j.get - jb) / bc;
+            `ka = ia × ac + ja; `kb = ib × bc + jb;
+            `xr = f64Get(a.re, ka); `xi = f64Get(a.im, ka);
+            `yr = f64Get(b.re, kb); `yi = f64Get(b.im, kb);
+            rs := listAppend(rs.get, xr × yr - xi × yi);
+            is := listAppend(is.get, xr × yi + xi × yr);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<ComplexMat : rows = nr; cols = nc; re = f64FromList(rs.get); im = f64FromList(is.get);>
+};
+
+`cmatDirectSum = { ComplexMat`a * ComplexMat`b ~>> ComplexMat :
+  `nr = a.rows + b.rows;
+  `nc = a.cols + b.cols;
+  `rs = local List(Float64) [];
+  `is = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= nr; unit } ~
+     { :
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= nc; unit } ~
+          { :
+            ({ : i.get < a.rows; j.get < a.cols;
+               `k = i.get × a.cols + j.get;
+               rs := listAppend(rs.get, f64Get(a.re, k));
+               is := listAppend(is.get, f64Get(a.im, k))
+             } ~
+             { : i.get >= a.rows; j.get >= a.cols;
+               `k = (i.get - a.rows) × b.cols + (j.get - a.cols);
+               rs := listAppend(rs.get, f64Get(b.re, k));
+               is := listAppend(is.get, f64Get(b.im, k))
+             } ~
+             { :
+               rs := listAppend(rs.get, 0.0);
+               is := listAppend(is.get, 0.0)
+             })(unit);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<ComplexMat : rows = nr; cols = nc; re = f64FromList(rs.get); im = f64FromList(is.get);>
+};
+
+# Partial trace Tr_B(rho) for rho on C^{dimA} ⊗ C^{dimB}
+`cmatPartialTraceB = { ComplexMat`rho * Nat`dimA * Nat`dimB ~>> ComplexMat :
+  `n = dimA × dimB;
+  rho.rows = n; rho.cols = n;
+  `rs = local List(Float64) [];
+  `is = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= dimA; unit } ~
+     { :
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= dimA; unit } ~
+          { :
+            `sr = local Float64 0.0;
+            `si = local Float64 0.0;
+            `b = local Nat 0;
+            `bL = { :
+              ({ : b.get >= dimB; unit } ~
+               { :
+                 `r = i.get × dimB + b.get;
+                 `c = j.get × dimB + b.get;
+                 `k = r × n + c;
+                 sr := sr.get + f64Get(rho.re, k);
+                 si := si.get + f64Get(rho.im, k);
+                 b +:= 1; bL()
+               })(unit)
+            };
+            bL();
+            rs := listAppend(rs.get, sr.get);
+            is := listAppend(is.get, si.get);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<ComplexMat : rows = dimA; cols = dimA; re = f64FromList(rs.get); im = f64FromList(is.get);>
+};
+
+# Partial trace Tr_A(rho) for rho on C^{dimA} ⊗ C^{dimB}
+`cmatPartialTraceA = { ComplexMat`rho * Nat`dimA * Nat`dimB ~>> ComplexMat :
+  `n = dimA × dimB;
+  rho.rows = n; rho.cols = n;
+  `rs = local List(Float64) [];
+  `is = local List(Float64) [];
+  `i = local Nat 0;
+  `iL = { :
+    ({ : i.get >= dimB; unit } ~
+     { :
+       `j = local Nat 0;
+       `jL = { :
+         ({ : j.get >= dimB; unit } ~
+          { :
+            `sr = local Float64 0.0;
+            `si = local Float64 0.0;
+            `a = local Nat 0;
+            `aL = { :
+              ({ : a.get >= dimA; unit } ~
+               { :
+                 `r = a.get × dimB + i.get;
+                 `c = a.get × dimB + j.get;
+                 `k = r × n + c;
+                 sr := sr.get + f64Get(rho.re, k);
+                 si := si.get + f64Get(rho.im, k);
+                 a +:= 1; aL()
+               })(unit)
+            };
+            aL();
+            rs := listAppend(rs.get, sr.get);
+            is := listAppend(is.get, si.get);
+            j +:= 1; jL()
+          })(unit)
+       };
+       jL();
+       i +:= 1; iL()
+     })(unit)
+  };
+  iL();
+  @<ComplexMat : rows = dimB; cols = dimB; re = f64FromList(rs.get); im = f64FromList(is.get);>
+};
+
+# --- Hermitian Eigendecomposition, Complex SVD, Norms & Functional Calculus ---
+
+`eigHerm = { ComplexMat`h ~>> (TensorVal * ComplexMat) :
+  h.rows = h.cols;
+  `n = h.rows;
+  (`valsArr, `vr, `vi) = c64HermEig((h.re, h.im, n));
+  (@<TensorVal : shape = [n]; variance = ["up"]; data = valsArr;>,
+   @<ComplexMat : rows = n; cols = n; re = vr; im = vi;>)
+};
+
+`svdComplex = { ComplexMat`a ~>> (ComplexMat * TensorVal * ComplexMat) :
+  `m = a.rows; `n = a.cols;
+  `k = ({ : m <= n; m } ~ { : n })(unit);
+  (`ur, `ui, `sArr, `vhr, `vhi) = c64Svd((a.re, a.im, m, n));
+  (@<ComplexMat : rows = m; cols = k; re = ur; im = ui;>,
+   @<TensorVal : shape = [k]; variance = ["up"]; data = sArr;>,
+   @<ComplexMat : rows = k; cols = n; re = vhr; im = vhi;>)
+};
+
+`cmatOpNorm = { ComplexMat`a ~>> Float64 :
+  (`u, `s, `vh) = svdComplex(a);
+  ({ : s.data.length = 0; 0.0 } ~ { : f64Get(s.data, 0) })(unit)
+};
+
+`cmatSchattenNorm = { ComplexMat`a * Float64`p ~>> Float64 :
+  (`u, `s, `vh) = svdComplex(a);
+  `acc = local List(Float64) [];
+  for `sv in s.data do
+    ({ : sv > 0.0; acc := listAppend(acc.get, mathPow(sv, p)) } ~ { : unit })(unit)
+  od;
+  mathPow(f64Sum(acc.get), floatDiv(1.0, p))
+};
+
+# Exact functional calculus f(H) = U * diag(f(lambda)) * U^* for real scalar f
+`cmatFuncHerm = { ComplexMat`h * Any`fn ~>> ComplexMat :
+  (`vals, `u) = eigHerm(h);
+  `fvals = local List(Float64) [];
+  for `lam in vals.data do
+    fvals := listAppend(fvals.get, asFloatVal(fn(lam)))
+  od;
+  `dMat = cdiagReal(fvals.get);
+  cmatMul(cmatMul(u, dMat), cmatDag(u))
+};
+
+# Complex functional calculus f(H) = U * diag(fnRe(lam) + i fnIm(lam)) * U^*
+`cmatFuncHermComplex = { ComplexMat`h * Any`fnRe * Any`fnIm ~>> ComplexMat :
+  (`vals, `u) = eigHerm(h);
+  `fr = local List(Float64) [];
+  `fi = local List(Float64) [];
+  for `lam in vals.data do
+    fr := listAppend(fr.get, asFloatVal(fnRe(lam)));
+    fi := listAppend(fi.get, asFloatVal(fnIm(lam)))
+  od;
+  `dMat = cdiag(fr.get, fi.get);
+  cmatMul(cmatMul(u, dMat), cmatDag(u))
+};
+
+`cmatExpHerm = { ComplexMat`h ~>> ComplexMat :
+  cmatFuncHerm(h, { Float64`x ~>> Float64 : mathExp(x) })
+};
+
+`cmatLogHerm = { ComplexMat`h ~>> ComplexMat :
+  cmatFuncHerm(h, { Float64`x ~>> Float64 : mathLog(x) })
+};
+
+`cmatSqrtHerm = { ComplexMat`h ~>> ComplexMat :
+  cmatFuncHerm(h, { Float64`x ~>> Float64 :
+    ({ : x < 0.0; 0.0 } ~ { : mathSqrt(x) })(unit)
+  })
+};
+
+# Unitary propagator U(t) = exp(i * t * H) for Hermitian H
+`cmatExpIHerm = { ComplexMat`h * Float64`t ~>> ComplexMat :
+  cmatFuncHermComplex(h,
+    { Float64`x ~>> Float64 : mathCos(t × x) },
+    { Float64`x ~>> Float64 : mathSin(t × x) })
+};
+
+# Fractional/complex power H^{alpha} for positive-definite Hermitian H > 0
+`cmatPowHerm = { ComplexMat`h * Float64`alpha ~>> ComplexMat :
+  cmatFuncHerm(h, { Float64`x ~>> Float64 : mathPow(x, alpha) })
+};
+
+# Imaginary power H^{i * t} = exp(i * t * log(H)) for H > 0 (Tomita-Takesaki modular flow!)
+`cmatPowIHerm = { ComplexMat`h * Float64`t ~>> ComplexMat :
+  cmatFuncHermComplex(h,
+    { Float64`x ~>> Float64 : mathCos(t × mathLog(x)) },
+    { Float64`x ~>> Float64 : mathSin(t × mathLog(x)) })
+};
+
+`cmatIsHermitian = { ComplexMat`h * Float64`tol ~>> Bool :
+  ({ : h.rows ≠ h.cols; Bool.false } ~
+   { : cmatFrobNorm(cmatSub(h, cmatDag(h))) <=? tol })(unit)
+};
+
+`cmatIsUnitary = { ComplexMat`u * Float64`tol ~>> Bool :
+  ({ : u.rows ≠ u.cols; Bool.false } ~
+   { : cmatFrobNorm(cmatSub(cmatMul(cmatDag(u), u), ceye(u.rows))) <=? tol })(unit)
+};
+
+# Format ComplexMat to LaTeX (for Literate Wombat PDFs)
+`cmatToLatex = { ComplexMat`a ~>> String :
+  `nr = a.rows; `nc = a.cols;
+  `rowsS = local List(String) [];
+  `r = local Nat 0;
+  `rL = { :
+    ({ : r.get >= nr; unit } ~
+     { :
+       `colsS = local List(String) [];
+       `c = local Nat 0;
+       `cL = { :
+         ({ : c.get >= nc; unit } ~
+          { :
+            (`xr, `xi) = cmatGet(a, r.get, c.get);
+            `ar = mathAbs(xr); `ai = mathAbs(xi);
+            `cell = ({ : ai <? 0.000000000001; floatFormat(xr) } ~
+                     { : ar <? 0.000000000001; floatFormat(xi) + "i" } ~
+                     { : xi <? 0.0; floatFormat(xr) + "-" + floatFormat(ai) + "i" } ~
+                     { : floatFormat(xr) + "+" + floatFormat(xi) + "i" })(unit);
+            colsS := listAppend(colsS.get, cell);
+            c +:= 1; cL()
+          })(unit)
+       };
+       cL();
+       rowsS := listAppend(rowsS.get, strJoin(" & ", colsS.get));
+       r +:= 1; rL()
+     })(unit)
+  };
+  rL();
+  "\\begin{pmatrix} " + strJoin(" \\\\ ", rowsS.get) + " \\end{pmatrix}"
+};
+
+%^export all
